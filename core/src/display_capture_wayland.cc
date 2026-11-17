@@ -513,6 +513,14 @@ class PipeWirePortalCapture : public IDisplayCapture {
     static const struct pw_stream_events stream_events = []() {
       struct pw_stream_events ev{};
       ev.version = PW_VERSION_STREAM_EVENTS;
+      ev.state_changed = [](void*, enum pw_stream_state old_state, enum pw_stream_state state,
+                            const char* error) {
+        LOG_INFO << "PipeWire stream state: " << pw_stream_state_as_string(old_state) << " -> "
+                 << pw_stream_state_as_string(state);
+        if (state == PW_STREAM_STATE_ERROR) {
+          LOG_ERROR << "PipeWire stream error: " << (error ? error : "unknown");
+        }
+      };
       ev.param_changed = [](void* data, uint32_t id, const struct spa_pod* param) {
         auto* self = static_cast<PipeWirePortalCapture*>(data);
         if (id != SPA_PARAM_Format || !param) return;
@@ -862,22 +870,33 @@ class PipeWirePortalCapture : public IDisplayCapture {
     uint8_t buffer[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 
+    // Size and framerate must be ranges, not fixed values. GNOME/Mutter
+    // advertises a fixed variable framerate of 0/1 (the real cap is in
+    // maxFramerate) and a fixed size equal to the monitor, so a fixed 60/1
+    // request never intersects and the stream silently gets no format and
+    // no buffers. A range that includes 0/1 matches Mutter, KDE and wlroots.
+    const int fps = target_fps > 0 ? target_fps : 60;
+    auto build_format = [&](enum spa_video_format format) {
+      struct spa_rectangle def_size = SPA_RECTANGLE(1920, 1080);
+      struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
+      struct spa_rectangle max_size = SPA_RECTANGLE(16384, 16384);
+      struct spa_fraction def_rate = SPA_FRACTION(static_cast<uint32_t>(fps), 1);
+      struct spa_fraction min_rate = SPA_FRACTION(0, 1);
+      struct spa_fraction max_rate = SPA_FRACTION(360, 1);
+      return static_cast<const struct spa_pod*>(spa_pod_builder_add_object(
+          &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+          SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+          SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+          SPA_FORMAT_VIDEO_format, SPA_POD_Id(format),
+          SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
+          SPA_FORMAT_VIDEO_framerate,
+          SPA_POD_CHOICE_RANGE_Fraction(&def_rate, &min_rate, &max_rate)));
+    };
+
     const struct spa_pod* params[2];
     // Phase 1.2: prefer DMA-BUF NV12 for zero-copy (0 extra GPU copies), fallback to BGRx shm
-    struct spa_video_info_raw info_nv12{};
-    info_nv12.format = SPA_VIDEO_FORMAT_NV12;
-    info_nv12.framerate.num = target_fps > 0 ? target_fps : 60;
-    info_nv12.framerate.denom = 1;
-    info_nv12.size.width = 0;  // let compositor choose
-    info_nv12.size.height = 0;
-
-    struct spa_video_info_raw info_bgrx{};
-    info_bgrx.format = SPA_VIDEO_FORMAT_BGRx;
-    info_bgrx.framerate.num = target_fps > 0 ? target_fps : 60;
-    info_bgrx.framerate.denom = 1;
-
-    params[0] = spa_format_video_raw_build(&b, SPA_PARAM_EnumFormat, &info_nv12);
-    params[1] = spa_format_video_raw_build(&b, SPA_PARAM_EnumFormat, &info_bgrx);
+    params[0] = build_format(SPA_VIDEO_FORMAT_NV12);
+    params[1] = build_format(SPA_VIDEO_FORMAT_BGRx);
 
     if (pw_stream_connect(pw_stream_,
                           PW_DIRECTION_INPUT,
