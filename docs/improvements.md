@@ -37,3 +37,17 @@ Where the change goes:
 - The setting should apply mid-session like the bitrate does, by reinitialising `GpuProcessor` and requesting a key frame, not by restarting the cast.
 
 A further option is to offer the receiver a resolution that matches the source shape (for example 1620×1080), so the TV letterboxes instead of the sender. Whether Chromecast and Google TV receivers accept non-16:9 resolutions in the OFFER is untested and would need checking on real devices (see `docs/DEVICE_MATRIX.md`).
+
+## No way back to the picker after "Remember this selection"
+
+### What happens
+
+On Wayland, GNOME's share dialog has a "Remember this selection" switch. With it on, the next cast reuses the same screen or window without showing the dialog. CastMirror honours that, but it offers no way to pick a different screen or window afterwards: the dialog never shows again, so the switch can never be turned off from it.
+
+### Workaround today
+
+Delete `portal_restore_token` (and `portal_restore_token_kind`) from `~/.config/castmirror/config.json` while CastMirror is closed. The next cast shows the dialog.
+
+### Proposed improvement
+
+A "Choose a different screen or window" action next to the Screen | Window toggle in `app/gui/cast_tab.cc` that clears the stored token for the selected kind. It only needs to clear the two config fields; `display_capture_wayland.cc` already shows the dialog when no token of the requested kind is stored. Hide the action when nothing is remembered for that kind.

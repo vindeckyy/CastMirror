@@ -11,6 +11,8 @@ All notable changes to CastMirror. Versions follow [Semantic Versioning](https:/
 - A stall-triggered reconnect always ended the cast with "The cast was ended on the TV". The reconnect STOPs the mirroring app itself, and the receiver's resulting CLOSE was read as the user pressing Back. It is now ignored while a reconnect is in progress. This affected Windows too.
 - Window sharing was unavailable on every Wayland desktop. The capability probe called `GetAvailableSourceTypes` as a D-Bus method, but `AvailableSourceTypes` is a property of `org.freedesktop.portal.ScreenCast`, so the call always failed and the Window toggle stayed hidden. It now reads the property.
 - Choosing Window on Wayland could share the whole screen without showing the window picker. The saved portal restore token was offered whenever the UI's current choice matched the requested kind, rather than the kind the token was issued for, so a screen token silently restored the screen. The token's kind is now saved with it (`portal_restore_token_kind`).
+- On Wayland, the TV could show a frozen picture for the rest of the cast. A few seconds in, GNOME sometimes fails a format renegotiation ("no more input formats") and the PipeWire stream dies, and the idle re-send then repeated the last frame indefinitely. The re-send now stops when the stream errors, so the session reconnects with a fresh stream instead.
+- GNOME's "Remember this selection" switch now decides whether the next Wayland cast skips the picker, for windows as well as screens. Turning it off clears the stored choice, and a reconnect mid-cast reuses that cast's own choice so the picker never interrupts it.
 
 ## 1.0.4 - 2026-11-18
 

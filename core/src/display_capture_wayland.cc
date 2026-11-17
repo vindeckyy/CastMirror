@@ -192,6 +192,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
       return false;
     }
 
+    stream_failed_.store(false);
     running_ = true;
     capture_thread_ =
         std::thread(&PipeWirePortalCapture::StreamLoop, this, node_id, target_fps_.load());
@@ -396,18 +397,28 @@ class PipeWirePortalCapture : public IDisplayCapture {
                           "persist_mode",
                           g_variant_new_uint32(2));  // 2 = Persist until revoked
 
+    // A restore_token makes the portal reuse a previous choice silently, with
+    // no picker. Which token to offer:
+    //  - This capture object already ran (a reconnect within one cast): its
+    //    own token, so the picker never interrupts a running cast.
+    //  - A new cast: the persisted token, if it was issued for the same kind.
+    //    The portal only issues one when the user turns on "Remember this
+    //    selection" in its dialog, so that switch decides whether the next
+    //    cast skips the picker, for screens and windows alike.
+    // The token's kind must match: the portal restores a monitor token as the
+    // whole screen even for a Window request. (last_source_kind is the UI's
+    // current choice, saved as soon as the toggle moves, so it cannot be used.)
     const auto& cfg = ConfigStore::Instance().Get();
-    // Only pass a restore_token when the requested kind matches the kind the
-    // token was issued for. The portal restores a token's source silently, so
-    // a monitor token offered for a Window request shares the whole screen
-    // and never shows the window picker. (last_source_kind is the UI's current
-    // choice, saved as soon as the toggle moves, so it cannot be used here.)
-    if (!cfg.portal_restore_token.empty() &&
-        cfg.portal_restore_token_kind == CaptureSourceKindToString(requested_source_.kind)) {
-      g_variant_builder_add(&select_builder,
-                            "{sv}",
-                            "restore_token",
-                            g_variant_new_string(cfg.portal_restore_token.c_str()));
+    const std::string requested_kind = CaptureSourceKindToString(requested_source_.kind);
+    std::string restore_token;
+    if (!session_restore_token_.empty() && session_restore_token_kind_ == requested_kind) {
+      restore_token = session_restore_token_;
+    } else if (cfg.portal_restore_token_kind == requested_kind) {
+      restore_token = cfg.portal_restore_token;
+    }
+    if (!restore_token.empty()) {
+      g_variant_builder_add(
+          &select_builder, "{sv}", "restore_token", g_variant_new_string(restore_token.c_str()));
     }
 
     GVariant* select_results = nullptr;
@@ -488,11 +499,24 @@ class PipeWirePortalCapture : public IDisplayCapture {
     g_variant_unref(streams);
 
     const char* new_restore_token = nullptr;
-    if (g_variant_lookup(start_results, "restore_token", "&s", &new_restore_token)) {
-      if (new_restore_token && new_restore_token[0] != '\0') {
-        auto& mcfg = ConfigStore::Instance().Mutable();
-        mcfg.portal_restore_token = new_restore_token;
-        mcfg.portal_restore_token_kind = CaptureSourceKindToString(requested_source_.kind);
+    const bool got_token =
+        g_variant_lookup(start_results, "restore_token", "&s", &new_restore_token) &&
+        new_restore_token && new_restore_token[0] != '\0';
+    if (got_token) {
+      session_restore_token_ = new_restore_token;
+      session_restore_token_kind_ = CaptureSourceKindToString(requested_source_.kind);
+      auto& mcfg = ConfigStore::Instance().Mutable();
+      mcfg.portal_restore_token = new_restore_token;
+      mcfg.portal_restore_token_kind = session_restore_token_kind_;
+      ConfigStore::Instance().Save();
+    } else if (session_restore_token_.empty()) {
+      // No token: the user left "Remember this selection" off. Drop any stored
+      // token for this kind (the dialog only showed because it was stale) so
+      // the choice is honoured on the next cast too.
+      auto& mcfg = ConfigStore::Instance().Mutable();
+      if (mcfg.portal_restore_token_kind == CaptureSourceKindToString(requested_source_.kind)) {
+        mcfg.portal_restore_token.clear();
+        mcfg.portal_restore_token_kind.clear();
         ConfigStore::Instance().Save();
       }
     }
@@ -535,12 +559,20 @@ class PipeWirePortalCapture : public IDisplayCapture {
     static const struct pw_stream_events stream_events = []() {
       struct pw_stream_events ev{};
       ev.version = PW_VERSION_STREAM_EVENTS;
-      ev.state_changed = [](void*, enum pw_stream_state old_state, enum pw_stream_state state,
-                            const char* error) {
+      ev.state_changed = [](void* data, enum pw_stream_state old_state,
+                            enum pw_stream_state state, const char* error) {
+        auto* self = static_cast<PipeWirePortalCapture*>(data);
         LOG_INFO << "PipeWire stream state: " << pw_stream_state_as_string(old_state) << " -> "
                  << pw_stream_state_as_string(state);
         if (state == PW_STREAM_STATE_ERROR) {
-          LOG_ERROR << "PipeWire stream error: " << (error ? error : "unknown");
+          // Seen on GNOME a few seconds into a cast: a format renegotiation
+          // fails ("no more input formats") and the stream is dead. Stop the
+          // idle re-send, or it would show the last frame on the TV forever;
+          // without it the session's stall detector reconnects, which starts
+          // a fresh stream with this cast's restore token (no picker).
+          self->stream_failed_.store(true);
+          LOG_ERROR << "PipeWire stream error: " << (error ? error : "unknown")
+                    << "; stopping idle re-send so the session reconnects";
         }
       };
       ev.param_changed = [](void* data, uint32_t id, const struct spa_pod* param) {
@@ -987,7 +1019,10 @@ class PipeWirePortalCapture : public IDisplayCapture {
 
   // Runs on the PipeWire main loop. Lock order: last_frame_mutex_, then mutex_.
   void ResendIdleFrame() {
-    if (!running_.load()) return;
+    if (!running_.load() || stream_failed_.load()) return;
+    // Also log from the timer: a compositor that stops sending frames never
+    // runs the process callback, and that silence is what the line is for.
+    MaybeLogFrameStats();
     const auto now = Clock::now();
     std::lock_guard<std::mutex> lk(last_frame_mutex_);
     if (!have_last_frame_ || now - last_emit_ < kIdleResendAfter) return;
@@ -1047,10 +1082,17 @@ class PipeWirePortalCapture : public IDisplayCapture {
   struct spa_hook stream_listener_{};
   struct spa_source* resend_timer_ = nullptr;
 
+  // Token from this capture object's own portal session. CastSession makes a
+  // new capture object per cast and reuses it across reconnects, so this is
+  // what lets a reconnect skip the picker without skipping it on a new cast.
+  std::string session_restore_token_;
+  std::string session_restore_token_kind_;
+
   std::mutex last_frame_mutex_;
   CapturedVideoFrame last_frame_;
   bool have_last_frame_ = false;
 
+  std::atomic<bool> stream_failed_{false};
   std::atomic<uint64_t> frames_fresh_{0};
   std::atomic<uint64_t> frames_empty_{0};
   std::atomic<uint64_t> frames_resent_{0};
