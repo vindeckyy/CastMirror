@@ -7,6 +7,8 @@ All notable changes to CastMirror. Versions follow [Semantic Versioning](https:/
 
 ### Fixed
 - Casting on a Wayland desktop sat on "Connecting" and then failed with "Screen share permission denied or timed out", even after the screen was chosen in the system dialog. The PipeWire stream asked for a fixed 60 fps, but GNOME (Mutter) offers a variable frame rate of 0/1 with the real cap in `maxFramerate`, so the formats never intersected and no frame ever arrived. The stream now asks for a frame-rate and size range, and PipeWire stream state changes and errors are logged.
+- On Wayland, a still screen or a paused video ended the cast after about 5 seconds. GNOME only sends a frame when the screen changes, so the video-stall detector fired. The last frame is now re-sent every 100 ms while the screen is idle, on the same monotonic timeline as fresh frames, as the X11 and Windows capture already did.
+- A stall-triggered reconnect always ended the cast with "The cast was ended on the TV". The reconnect STOPs the mirroring app itself, and the receiver's resulting CLOSE was read as the user pressing Back. It is now ignored while a reconnect is in progress. This affected Windows too.
 
 ## 1.0.4 - 2026-11-18
 
