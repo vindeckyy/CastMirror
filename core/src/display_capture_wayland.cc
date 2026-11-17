@@ -298,10 +298,12 @@ class PipeWirePortalCapture : public IDisplayCapture {
   }
 
  private:
-  // Probe whether the running portal/compositor advertises window source
-  // type via org.freedesktop.portal.ScreenCast.GetAvailableSourceTypes.
-  // Returns false if the call is unavailable (older portal) — in that case
-  // we conservatively report no window support and the UI hides the toggle.
+  // Probe whether the running portal/compositor advertises the window source
+  // type. AvailableSourceTypes is a D-Bus property of
+  // org.freedesktop.portal.ScreenCast, not a method: calling a
+  // "GetAvailableSourceTypes" method always failed with UnknownMethod, so the
+  // Window toggle was hidden on every Wayland desktop. Returns false if the
+  // property is unavailable (older portal) and the UI hides the toggle.
   static bool ProbePortalWindowSupport() {
     GError* err = nullptr;
     GDBusConnection* conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
@@ -312,10 +314,12 @@ class PipeWirePortalCapture : public IDisplayCapture {
     GVariant* reply = g_dbus_connection_call_sync(conn,
                                                   "org.freedesktop.portal.Desktop",
                                                   "/org/freedesktop/portal/desktop",
-                                                  "org.freedesktop.portal.ScreenCast",
-                                                  "GetAvailableSourceTypes",
-                                                  nullptr,
-                                                  G_VARIANT_TYPE("(u)"),
+                                                  "org.freedesktop.DBus.Properties",
+                                                  "Get",
+                                                  g_variant_new("(ss)",
+                                                                "org.freedesktop.portal.ScreenCast",
+                                                                "AvailableSourceTypes"),
+                                                  G_VARIANT_TYPE("(v)"),
                                                   G_DBUS_CALL_FLAGS_NONE,
                                                   5000,
                                                   nullptr,
@@ -326,7 +330,12 @@ class PipeWirePortalCapture : public IDisplayCapture {
       return false;
     }
     uint32_t types = 0;
-    g_variant_get(reply, "(u)", &types);
+    GVariant* value = nullptr;
+    g_variant_get(reply, "(v)", &value);
+    if (value && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
+      types = g_variant_get_uint32(value);
+    }
+    if (value) g_variant_unref(value);
     g_variant_unref(reply);
     return (types & kPortalSourceWindow) != 0;
   }
@@ -388,11 +397,13 @@ class PipeWirePortalCapture : public IDisplayCapture {
                           g_variant_new_uint32(2));  // 2 = Persist until revoked
 
     const auto& cfg = ConfigStore::Instance().Get();
-    // Only pass a restore_token when the requested kind matches the kind we
-    // previously persisted a token for. A monitor token won't restore a
-    // window source and vice-versa; mismatched tokens make the portal error.
+    // Only pass a restore_token when the requested kind matches the kind the
+    // token was issued for. The portal restores a token's source silently, so
+    // a monitor token offered for a Window request shares the whole screen
+    // and never shows the window picker. (last_source_kind is the UI's current
+    // choice, saved as soon as the toggle moves, so it cannot be used here.)
     if (!cfg.portal_restore_token.empty() &&
-        CaptureSourceKindFromString(cfg.last_source_kind) == requested_source_.kind) {
+        cfg.portal_restore_token_kind == CaptureSourceKindToString(requested_source_.kind)) {
       g_variant_builder_add(&select_builder,
                             "{sv}",
                             "restore_token",
@@ -479,7 +490,9 @@ class PipeWirePortalCapture : public IDisplayCapture {
     const char* new_restore_token = nullptr;
     if (g_variant_lookup(start_results, "restore_token", "&s", &new_restore_token)) {
       if (new_restore_token && new_restore_token[0] != '\0') {
-        ConfigStore::Instance().Mutable().portal_restore_token = new_restore_token;
+        auto& mcfg = ConfigStore::Instance().Mutable();
+        mcfg.portal_restore_token = new_restore_token;
+        mcfg.portal_restore_token_kind = CaptureSourceKindToString(requested_source_.kind);
         ConfigStore::Instance().Save();
       }
     }

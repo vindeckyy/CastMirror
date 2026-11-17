@@ -54,6 +54,10 @@ struct AppConfig {
   bool adaptive_enabled = true;
   bool subnet_scan_enabled = false;
   std::string portal_restore_token;
+  // Source kind ("monitor"/"window") the portal_restore_token was issued for.
+  // A token restores the exact source it was issued for, without the picker,
+  // so it must only be offered for the same kind.
+  std::string portal_restore_token_kind;
   bool first_run_complete = false;
   int window_width = 920;
   int window_height = 700;
