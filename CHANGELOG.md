@@ -13,6 +13,7 @@ All notable changes to CastMirror. Versions follow [Semantic Versioning](https:/
 - Choosing Window on Wayland could share the whole screen without showing the window picker. The saved portal restore token was offered whenever the UI's current choice matched the requested kind, rather than the kind the token was issued for, so a screen token silently restored the screen. The token's kind is now saved with it (`portal_restore_token_kind`).
 - On Wayland, the TV could show a frozen picture for the rest of the cast. A few seconds in, GNOME sometimes fails a format renegotiation ("no more input formats") and the PipeWire stream dies, and the idle re-send then repeated the last frame indefinitely. The re-send now stops when the stream errors, so the session reconnects with a fresh stream instead.
 - GNOME's "Remember this selection" switch now decides whether the next Wayland cast skips the picker, for windows as well as screens. Turning it off clears the stored choice, and a reconnect mid-cast reuses that cast's own choice so the picker never interrupts it.
+- A light stripe could appear along the right edge of the picture on the TV when the shared screen or window was not 16:9 (a 3:2 laptop screen, for one). libswscale writes rows in whole SIMD blocks, so a picture width that is not a multiple of 8 spilled a few pixels into the black bar beside it. The bar is now repainted after every scale. This affected Windows too.
 
 ## 1.0.4 - 2026-11-18
 

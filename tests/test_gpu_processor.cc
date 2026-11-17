@@ -347,3 +347,49 @@ TEST(GpuProcessorTest, FullFrameNv12ConversionWithoutLetterboxRespectsGuardBytes
     EXPECT_EQ(uv[i], 0xCD);
   }
 }
+
+// libswscale writes rows in whole SIMD blocks, so a fit width that is not a
+// multiple of the block spilled a few pixels into the right letterbox bar. A
+// 3:2 laptop screen (2880x1920 -> 1620-wide picture) showed a 4 px light
+// stripe on the TV. Every bar pixel right of the picture must stay black.
+TEST(GpuProcessorTest, RightBarStaysBlackWhenFitWidthIsNotABlockMultiple) {
+  const int sw = 2880, sh = 1920, dw = 1920, dh = 1080;
+  const FitRect fit = ExpectedFit(sw, sh, dw, dh);
+  ASSERT_NE(fit.w % 8, 0) << "test needs a fit width that is not a multiple of 8";
+
+  GpuProcessor gp;
+  ASSERT_TRUE(gp.Initialize(sw, sh, dw, dh));
+  CapturedVideoFrame src = MakeSolidFrame(sw, sh, 255, 255, 255);
+
+  const int y_stride = dw;
+  const int uv_stride = dw;
+  std::vector<uint8_t> y(static_cast<size_t>(y_stride) * dh);
+  std::vector<uint8_t> uv(static_cast<size_t>(uv_stride) * (dh / 2));
+  ASSERT_TRUE(gp.ConvertBgraToNv12(src, y.data(), y_stride, uv.data(), uv_stride));
+
+  for (int row = fit.y; row < fit.y + fit.h; row += 97) {
+    for (int x = fit.x + fit.w; x < dw; ++x) {
+      ASSERT_EQ(y[static_cast<size_t>(row) * y_stride + x], 16) << "Y row " << row << " x " << x;
+    }
+  }
+  for (int row = fit.y / 2; row < (fit.y + fit.h) / 2; row += 53) {
+    for (int x = fit.x + fit.w; x < dw; ++x) {
+      ASSERT_EQ(uv[static_cast<size_t>(row) * uv_stride + x], 128) << "UV row " << row << " x " << x;
+    }
+  }
+
+  std::vector<uint8_t> u(static_cast<size_t>(dw / 2) * (dh / 2));
+  std::vector<uint8_t> v(u.size());
+  ASSERT_TRUE(gp.ConvertBgraToYuv420p(src, y.data(), y_stride, u.data(), dw / 2, v.data(), dw / 2));
+  for (int row = fit.y; row < fit.y + fit.h; row += 97) {
+    for (int x = fit.x + fit.w; x < dw; ++x) {
+      ASSERT_EQ(y[static_cast<size_t>(row) * y_stride + x], 16) << "YUV420p Y row " << row << " x " << x;
+    }
+  }
+  for (int row = fit.y / 2; row < (fit.y + fit.h) / 2; row += 53) {
+    for (int x = (fit.x + fit.w) / 2; x < dw / 2; ++x) {
+      ASSERT_EQ(u[static_cast<size_t>(row) * (dw / 2) + x], 128) << "U row " << row << " x " << x;
+      ASSERT_EQ(v[static_cast<size_t>(row) * (dw / 2) + x], 128) << "V row " << row << " x " << x;
+    }
+  }
+}

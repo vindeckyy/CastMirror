@@ -42,6 +42,10 @@ class GpuProcessor {
  private:
   bool EnsureSource(const CapturedVideoFrame& src);
 
+  // Repaints the letterbox bar right of the fit rect, which libswscale's
+  // block-wise row writes can spill into (see FillBar in gpu_processor.cc).
+  void RepaintNv12RightBar(uint8_t* dst_y, int y_stride, uint8_t* dst_uv, int uv_stride) const;
+
   int src_width_ = 0;
   int src_height_ = 0;
   int dst_width_ = 0;
