@@ -374,7 +374,8 @@ TEST(GpuProcessorTest, RightBarStaysBlackWhenFitWidthIsNotABlockMultiple) {
   }
   for (int row = fit.y / 2; row < (fit.y + fit.h) / 2; row += 53) {
     for (int x = fit.x + fit.w; x < dw; ++x) {
-      ASSERT_EQ(uv[static_cast<size_t>(row) * uv_stride + x], 128) << "UV row " << row << " x " << x;
+      ASSERT_EQ(uv[static_cast<size_t>(row) * uv_stride + x], 128)
+          << "UV row " << row << " x " << x;
     }
   }
 
@@ -383,7 +384,8 @@ TEST(GpuProcessorTest, RightBarStaysBlackWhenFitWidthIsNotABlockMultiple) {
   ASSERT_TRUE(gp.ConvertBgraToYuv420p(src, y.data(), y_stride, u.data(), dw / 2, v.data(), dw / 2));
   for (int row = fit.y; row < fit.y + fit.h; row += 97) {
     for (int x = fit.x + fit.w; x < dw; ++x) {
-      ASSERT_EQ(y[static_cast<size_t>(row) * y_stride + x], 16) << "YUV420p Y row " << row << " x " << x;
+      ASSERT_EQ(y[static_cast<size_t>(row) * y_stride + x], 16)
+          << "YUV420p Y row " << row << " x " << x;
     }
   }
   for (int row = fit.y / 2; row < (fit.y + fit.h) / 2; row += 53) {

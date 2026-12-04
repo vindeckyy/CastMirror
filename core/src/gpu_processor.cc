@@ -23,7 +23,8 @@ void FillBar(uint8_t* plane, int stride, int row_begin, int row_end, int x_begin
              uint8_t value) {
   if (x_begin >= x_end) return;
   for (int row = row_begin; row < row_end; ++row) {
-    std::memset(plane + static_cast<size_t>(row) * stride + x_begin, value,
+    std::memset(plane + static_cast<size_t>(row) * stride + x_begin,
+                value,
                 static_cast<size_t>(x_end - x_begin));
   }
 }

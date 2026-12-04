@@ -312,19 +312,18 @@ class PipeWirePortalCapture : public IDisplayCapture {
       if (err) g_error_free(err);
       return false;
     }
-    GVariant* reply = g_dbus_connection_call_sync(conn,
-                                                  "org.freedesktop.portal.Desktop",
-                                                  "/org/freedesktop/portal/desktop",
-                                                  "org.freedesktop.DBus.Properties",
-                                                  "Get",
-                                                  g_variant_new("(ss)",
-                                                                "org.freedesktop.portal.ScreenCast",
-                                                                "AvailableSourceTypes"),
-                                                  G_VARIANT_TYPE("(v)"),
-                                                  G_DBUS_CALL_FLAGS_NONE,
-                                                  5000,
-                                                  nullptr,
-                                                  &err);
+    GVariant* reply = g_dbus_connection_call_sync(
+        conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", "org.freedesktop.portal.ScreenCast", "AvailableSourceTypes"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        5000,
+        nullptr,
+        &err);
     g_object_unref(conn);
     if (!reply) {
       if (err) g_error_free(err);
@@ -559,8 +558,10 @@ class PipeWirePortalCapture : public IDisplayCapture {
     static const struct pw_stream_events stream_events = []() {
       struct pw_stream_events ev{};
       ev.version = PW_VERSION_STREAM_EVENTS;
-      ev.state_changed = [](void* data, enum pw_stream_state old_state,
-                            enum pw_stream_state state, const char* error) {
+      ev.state_changed = [](void* data,
+                            enum pw_stream_state old_state,
+                            enum pw_stream_state state,
+                            const char* error) {
         auto* self = static_cast<PipeWirePortalCapture*>(data);
         LOG_INFO << "PipeWire stream state: " << pw_stream_state_as_string(old_state) << " -> "
                  << pw_stream_state_as_string(state);
@@ -947,11 +948,17 @@ class PipeWirePortalCapture : public IDisplayCapture {
       struct spa_fraction min_rate = SPA_FRACTION(0, 1);
       struct spa_fraction max_rate = SPA_FRACTION(360, 1);
       return static_cast<const struct spa_pod*>(spa_pod_builder_add_object(
-          &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-          SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-          SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-          SPA_FORMAT_VIDEO_format, SPA_POD_Id(format),
-          SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
+          &b,
+          SPA_TYPE_OBJECT_Format,
+          SPA_PARAM_EnumFormat,
+          SPA_FORMAT_mediaType,
+          SPA_POD_Id(SPA_MEDIA_TYPE_video),
+          SPA_FORMAT_mediaSubtype,
+          SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+          SPA_FORMAT_VIDEO_format,
+          SPA_POD_Id(format),
+          SPA_FORMAT_VIDEO_size,
+          SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
           SPA_FORMAT_VIDEO_framerate,
           SPA_POD_CHOICE_RANGE_Fraction(&def_rate, &min_rate, &max_rate)));
     };
@@ -1038,7 +1045,8 @@ class PipeWirePortalCapture : public IDisplayCapture {
     }
     // Advance the same monotonic timeline fresh frames use, as FramePacer
     // does, so the receiver keeps playing by RTP time while the screen is still.
-    const auto elapsed = std::max(now - last_emit_now_, Clock::duration(std::chrono::milliseconds(1)));
+    const auto elapsed =
+        std::max(now - last_emit_now_, Clock::duration(std::chrono::milliseconds(1)));
     last_frame_.timestamp = last_emit_ts_ + elapsed;
     last_emit_ts_ = last_frame_.timestamp;
     last_emit_now_ = now;
@@ -1050,9 +1058,9 @@ class PipeWirePortalCapture : public IDisplayCapture {
   // One line every 10 s: what PipeWire delivered versus what we re-sent, so a
   // choppy or frozen picture can be traced to the compositor or to us.
   void MaybeLogFrameStats() {
-    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               Clock::now().time_since_epoch())
-                               .count();
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+            .count();
     int64_t last = stats_logged_ms_.load();
     if (last == 0) {
       stats_logged_ms_.compare_exchange_strong(last, now_ms);
@@ -1063,8 +1071,9 @@ class PipeWirePortalCapture : public IDisplayCapture {
     const uint64_t fresh = frames_fresh_.exchange(0);
     const uint64_t empty = frames_empty_.exchange(0);
     const uint64_t resent = frames_resent_.exchange(0);
-    LOG_INFO << "PipeWire capture: " << static_cast<double>(fresh) / secs << " fps from compositor, "
-             << empty << " empty/corrupt buffers skipped, " << resent << " idle re-sends";
+    LOG_INFO << "PipeWire capture: " << static_cast<double>(fresh) / secs
+             << " fps from compositor, " << empty << " empty/corrupt buffers skipped, " << resent
+             << " idle re-sends";
   }
 
   // Idle re-send cadence: well inside the session's 400 ms stall warning, but
