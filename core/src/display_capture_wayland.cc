@@ -804,8 +804,8 @@ class PipeWirePortalCapture : public IDisplayCapture {
                                           : (static_cast<size_t>(stride) * self->height_);
             size_t copy_size = std::min(avail_bytes, min_needed);
             if (copy_size == 0) return;
-            vf.data.resize(copy_size);
-            std::memcpy(vf.data.data(), ptr, copy_size);
+            // assign(), not resize()+memcpy(): resize zero-fills ~22 MB first.
+            vf.data.assign(ptr, ptr + copy_size);
             vf.width = self->width_;
             vf.height = self->height_;
             vf.stride = stride;
@@ -961,12 +961,17 @@ class PipeWirePortalCapture : public IDisplayCapture {
     params[0] = build_format(SPA_VIDEO_FORMAT_NV12);
     params[1] = build_format(SPA_VIDEO_FORMAT_BGRx);
 
+    // No PW_STREAM_FLAG_RT_PROCESS: that runs the process callback on
+    // PipeWire's realtime data-loop thread, which rtkit caps at 200 ms of CPU
+    // without sleeping (RLIMIT_RTTIME). Copying a 2880x1920 BGRx frame per
+    // callback at 60 fps outran that cap and the kernel SIGKILLed the whole
+    // app mid-cast, with no log line or core dump. The callback runs on this
+    // stream's own main-loop thread instead.
     if (pw_stream_connect(pw_stream_,
                           PW_DIRECTION_INPUT,
                           node_id,
                           static_cast<enum pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |
-                                                            PW_STREAM_FLAG_MAP_BUFFERS |
-                                                            PW_STREAM_FLAG_RT_PROCESS),
+                                                            PW_STREAM_FLAG_MAP_BUFFERS),
                           params,
                           2) < 0) {
       LOG_ERROR << "Failed to connect PipeWire stream to node " << node_id;
