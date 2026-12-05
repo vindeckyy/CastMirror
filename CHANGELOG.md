@@ -3,6 +3,19 @@
 All notable changes to CastMirror. Versions follow [Semantic Versioning](https://semver.org/).
 
 
+## Unreleased
+
+### Fixed
+- Casting on a Wayland desktop sat on "Connecting" and then failed with "Screen share permission denied or timed out", even after the screen was chosen in the system dialog. The PipeWire stream asked for a fixed 60 fps, but GNOME (Mutter) offers a variable frame rate of 0/1 with the real cap in `maxFramerate`, so the formats never intersected and no frame ever arrived. The stream now asks for a frame-rate and size range, and PipeWire stream state changes and errors are logged.
+- On Wayland, a still screen or a paused video ended the cast after about 5 seconds. GNOME only sends a frame when the screen changes, so the video-stall detector fired. The last frame is now re-sent every 100 ms while the screen is idle, on the same monotonic timeline as fresh frames, as the X11 and Windows capture already did.
+- A stall-triggered reconnect always ended the cast with "The cast was ended on the TV". The reconnect STOPs the mirroring app itself, and the receiver's resulting CLOSE was read as the user pressing Back. It is now ignored while a reconnect is in progress. This affected Windows too.
+- Window sharing was unavailable on every Wayland desktop. The capability probe called `GetAvailableSourceTypes` as a D-Bus method, but `AvailableSourceTypes` is a property of `org.freedesktop.portal.ScreenCast`, so the call always failed and the Window toggle stayed hidden. It now reads the property.
+- Choosing Window on Wayland could share the whole screen without showing the window picker. The saved portal restore token was offered whenever the UI's current choice matched the requested kind, rather than the kind the token was issued for, so a screen token silently restored the screen. The token's kind is now saved with it (`portal_restore_token_kind`).
+- On Wayland, the TV could show a frozen picture for the rest of the cast. A few seconds in, GNOME sometimes fails a format renegotiation ("no more input formats") and the PipeWire stream dies, and the idle re-send then repeated the last frame indefinitely. The re-send now stops when the stream errors, so the session reconnects with a fresh stream instead.
+- GNOME's "Remember this selection" switch now decides whether the next Wayland cast skips the picker, for windows as well as screens. Turning it off clears the stored choice, and a reconnect mid-cast reuses that cast's own choice so the picker never interrupts it.
+- A light stripe could appear along the right edge of the picture on the TV when the shared screen or window was not 16:9 (a 3:2 laptop screen, for one). libswscale writes rows in whole SIMD blocks, so a picture width that is not a multiple of 8 spilled a few pixels into the black bar beside it. The bar is now repainted after every scale. This affected Windows too.
+- On Wayland, the Linux app vanished mid-cast with no error, log line or crash report, anywhere from connecting to about 30 seconds into streaming. The PipeWire stream ran its frame callback on PipeWire's realtime thread, which rtkit limits to 200 ms of CPU without sleeping (`RLIMIT_RTTIME`). Copying a large software frame (2880x1920 BGRx) at 60 fps went over that limit and the kernel killed the process with SIGKILL. The callback now runs on the stream's normal-priority thread, and frames are no longer zero-filled before each copy.
+
 ## 1.0.4 - 2026-11-18
 
 ### Fixed

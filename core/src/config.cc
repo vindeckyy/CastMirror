@@ -313,6 +313,8 @@ bool ConfigStore::Load(const std::string& custom_path) {
       ConfigReadBool(j, "subnet_scan_enabled", &config_.subnet_scan_enabled);
     if (j.contains("portal_restore_token"))
       ConfigReadString(j, "portal_restore_token", &config_.portal_restore_token);
+    if (j.contains("portal_restore_token_kind"))
+      ConfigReadString(j, "portal_restore_token_kind", &config_.portal_restore_token_kind);
     if (j.contains("first_run_complete"))
       ConfigReadBool(j, "first_run_complete", &config_.first_run_complete);
     if (j.contains("window_width")) ConfigReadInt(j, "window_width", &config_.window_width);
@@ -438,6 +440,7 @@ bool ConfigStore::Save(const std::string& custom_path) {
     j["adaptive_enabled"] = config_.adaptive_enabled;
     j["subnet_scan_enabled"] = config_.subnet_scan_enabled;
     j["portal_restore_token"] = config_.portal_restore_token;
+    j["portal_restore_token_kind"] = config_.portal_restore_token_kind;
     j["first_run_complete"] = config_.first_run_complete;
     j["window_width"] = config_.window_width;
     j["window_height"] = config_.window_height;

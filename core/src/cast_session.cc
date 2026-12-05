@@ -1759,7 +1759,12 @@ void CastSession::OnChannelMessage(const std::string& ns, const std::string& pay
           std::lock_guard<std::mutex> lock(channel_mutex_);
           transport_id = app_transport_id_;
         }
-        if (!transport_id.empty() && src_id == transport_id) {
+        if (recovery_.IsRecovering()) {
+          // The reconnect path STOPs the mirroring app itself before it
+          // relaunches, so the app's CLOSE is our own doing. Reading it as the
+          // user pressing Back ended every stall-triggered reconnect for good.
+          LOG_INFO << "Receiver closed the mirroring app during reconnect (expected)";
+        } else if (!transport_id.empty() && src_id == transport_id) {
           // The mirroring app itself closed (Back on the TV remote, another
           // app took over). Relaunching would fight the user, so end the cast.
           LOG_INFO << "Mirroring app closed on the receiver; ending the session";

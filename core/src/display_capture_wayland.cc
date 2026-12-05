@@ -39,6 +39,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <vector>
 #include <string>
@@ -192,6 +193,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
       return false;
     }
 
+    stream_failed_.store(false);
     running_ = true;
     capture_thread_ =
         std::thread(&PipeWirePortalCapture::StreamLoop, this, node_id, target_fps_.load());
@@ -208,6 +210,14 @@ class PipeWirePortalCapture : public IDisplayCapture {
     }
     if (capture_thread_.joinable()) {
       capture_thread_.join();
+    }
+    if (resend_timer_ && pw_loop_) {
+      pw_loop_destroy_source(pw_main_loop_get_loop(pw_loop_), resend_timer_);
+      resend_timer_ = nullptr;
+    }
+    {
+      std::lock_guard<std::mutex> lk(last_frame_mutex_);
+      last_frame_.reset();
     }
     if (pw_stream_) {
       pw_stream_destroy(pw_stream_);
@@ -289,10 +299,12 @@ class PipeWirePortalCapture : public IDisplayCapture {
   }
 
  private:
-  // Probe whether the running portal/compositor advertises window source
-  // type via org.freedesktop.portal.ScreenCast.GetAvailableSourceTypes.
-  // Returns false if the call is unavailable (older portal) — in that case
-  // we conservatively report no window support and the UI hides the toggle.
+  // Probe whether the running portal/compositor advertises the window source
+  // type. AvailableSourceTypes is a D-Bus property of
+  // org.freedesktop.portal.ScreenCast, not a method: calling a
+  // "GetAvailableSourceTypes" method always failed with UnknownMethod, so the
+  // Window toggle was hidden on every Wayland desktop. Returns false if the
+  // property is unavailable (older portal) and the UI hides the toggle.
   static bool ProbePortalWindowSupport() {
     GError* err = nullptr;
     GDBusConnection* conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
@@ -300,24 +312,30 @@ class PipeWirePortalCapture : public IDisplayCapture {
       if (err) g_error_free(err);
       return false;
     }
-    GVariant* reply = g_dbus_connection_call_sync(conn,
-                                                  "org.freedesktop.portal.Desktop",
-                                                  "/org/freedesktop/portal/desktop",
-                                                  "org.freedesktop.portal.ScreenCast",
-                                                  "GetAvailableSourceTypes",
-                                                  nullptr,
-                                                  G_VARIANT_TYPE("(u)"),
-                                                  G_DBUS_CALL_FLAGS_NONE,
-                                                  5000,
-                                                  nullptr,
-                                                  &err);
+    GVariant* reply = g_dbus_connection_call_sync(
+        conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", "org.freedesktop.portal.ScreenCast", "AvailableSourceTypes"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        5000,
+        nullptr,
+        &err);
     g_object_unref(conn);
     if (!reply) {
       if (err) g_error_free(err);
       return false;
     }
     uint32_t types = 0;
-    g_variant_get(reply, "(u)", &types);
+    GVariant* value = nullptr;
+    g_variant_get(reply, "(v)", &value);
+    if (value && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
+      types = g_variant_get_uint32(value);
+    }
+    if (value) g_variant_unref(value);
     g_variant_unref(reply);
     return (types & kPortalSourceWindow) != 0;
   }
@@ -378,16 +396,28 @@ class PipeWirePortalCapture : public IDisplayCapture {
                           "persist_mode",
                           g_variant_new_uint32(2));  // 2 = Persist until revoked
 
+    // A restore_token makes the portal reuse a previous choice silently, with
+    // no picker. Which token to offer:
+    //  - This capture object already ran (a reconnect within one cast): its
+    //    own token, so the picker never interrupts a running cast.
+    //  - A new cast: the persisted token, if it was issued for the same kind.
+    //    The portal only issues one when the user turns on "Remember this
+    //    selection" in its dialog, so that switch decides whether the next
+    //    cast skips the picker, for screens and windows alike.
+    // The token's kind must match: the portal restores a monitor token as the
+    // whole screen even for a Window request. (last_source_kind is the UI's
+    // current choice, saved as soon as the toggle moves, so it cannot be used.)
     const auto& cfg = ConfigStore::Instance().Get();
-    // Only pass a restore_token when the requested kind matches the kind we
-    // previously persisted a token for. A monitor token won't restore a
-    // window source and vice-versa; mismatched tokens make the portal error.
-    if (!cfg.portal_restore_token.empty() &&
-        CaptureSourceKindFromString(cfg.last_source_kind) == requested_source_.kind) {
-      g_variant_builder_add(&select_builder,
-                            "{sv}",
-                            "restore_token",
-                            g_variant_new_string(cfg.portal_restore_token.c_str()));
+    const std::string requested_kind = CaptureSourceKindToString(requested_source_.kind);
+    std::string restore_token;
+    if (!session_restore_token_.empty() && session_restore_token_kind_ == requested_kind) {
+      restore_token = session_restore_token_;
+    } else if (cfg.portal_restore_token_kind == requested_kind) {
+      restore_token = cfg.portal_restore_token;
+    }
+    if (!restore_token.empty()) {
+      g_variant_builder_add(
+          &select_builder, "{sv}", "restore_token", g_variant_new_string(restore_token.c_str()));
     }
 
     GVariant* select_results = nullptr;
@@ -468,9 +498,24 @@ class PipeWirePortalCapture : public IDisplayCapture {
     g_variant_unref(streams);
 
     const char* new_restore_token = nullptr;
-    if (g_variant_lookup(start_results, "restore_token", "&s", &new_restore_token)) {
-      if (new_restore_token && new_restore_token[0] != '\0') {
-        ConfigStore::Instance().Mutable().portal_restore_token = new_restore_token;
+    const bool got_token =
+        g_variant_lookup(start_results, "restore_token", "&s", &new_restore_token) &&
+        new_restore_token && new_restore_token[0] != '\0';
+    if (got_token) {
+      session_restore_token_ = new_restore_token;
+      session_restore_token_kind_ = CaptureSourceKindToString(requested_source_.kind);
+      auto& mcfg = ConfigStore::Instance().Mutable();
+      mcfg.portal_restore_token = new_restore_token;
+      mcfg.portal_restore_token_kind = session_restore_token_kind_;
+      ConfigStore::Instance().Save();
+    } else if (session_restore_token_.empty()) {
+      // No token: the user left "Remember this selection" off. Drop any stored
+      // token for this kind (the dialog only showed because it was stale) so
+      // the choice is honoured on the next cast too.
+      auto& mcfg = ConfigStore::Instance().Mutable();
+      if (mcfg.portal_restore_token_kind == CaptureSourceKindToString(requested_source_.kind)) {
+        mcfg.portal_restore_token.clear();
+        mcfg.portal_restore_token_kind.clear();
         ConfigStore::Instance().Save();
       }
     }
@@ -513,6 +558,24 @@ class PipeWirePortalCapture : public IDisplayCapture {
     static const struct pw_stream_events stream_events = []() {
       struct pw_stream_events ev{};
       ev.version = PW_VERSION_STREAM_EVENTS;
+      ev.state_changed = [](void* data,
+                            enum pw_stream_state old_state,
+                            enum pw_stream_state state,
+                            const char* error) {
+        auto* self = static_cast<PipeWirePortalCapture*>(data);
+        LOG_INFO << "PipeWire stream state: " << pw_stream_state_as_string(old_state) << " -> "
+                 << pw_stream_state_as_string(state);
+        if (state == PW_STREAM_STATE_ERROR) {
+          // Seen on GNOME a few seconds into a cast: a format renegotiation
+          // fails ("no more input formats") and the stream is dead. Stop the
+          // idle re-send, or it would show the last frame on the TV forever;
+          // without it the session's stall detector reconnects, which starts
+          // a fresh stream with this cast's restore token (no picker).
+          self->stream_failed_.store(true);
+          LOG_ERROR << "PipeWire stream error: " << (error ? error : "unknown")
+                    << "; stopping idle re-send so the session reconnects";
+        }
+      };
       ev.param_changed = [](void* data, uint32_t id, const struct spa_pod* param) {
         auto* self = static_cast<PipeWirePortalCapture*>(data);
         if (id != SPA_PARAM_Format || !param) return;
@@ -550,6 +613,20 @@ class PipeWirePortalCapture : public IDisplayCapture {
           pw_stream_queue_buffer(self->pw_stream_, b);
           return;
         }
+
+        // A buffer can carry no picture: a metadata-only update (size 0) or one
+        // the producer flagged corrupted. Encoding it, or keeping it as the
+        // idle re-send frame, would put a blank or stale picture on the TV.
+        if (sbuf->n_datas == 0 || !sbuf->datas || !sbuf->datas[0].chunk ||
+            (sbuf->datas[0].type != SPA_DATA_DmaBuf && sbuf->datas[0].chunk->size == 0) ||
+            (sbuf->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+          self->frames_empty_.fetch_add(1);
+          self->MaybeLogFrameStats();
+          pw_stream_queue_buffer(self->pw_stream_, b);
+          return;
+        }
+        self->frames_fresh_.fetch_add(1);
+        self->MaybeLogFrameStats();
 
         // Extract cursor plane if present (SPA_META_Cursor)
         bool has_cursor = false;
@@ -628,14 +705,19 @@ class PipeWirePortalCapture : public IDisplayCapture {
 
         // Keep the source timeline monotonic. Portals without usable pts fall
         // back to now(); when that does not advance, step by elapsed time.
-        if (source_ts <= self->last_emit_ts_) {
-          const auto elapsed = std::max(now - self->last_emit_now_, Clock::duration(1));
-          vf.timestamp = self->last_emit_ts_ + elapsed;
-        } else {
-          vf.timestamp = source_ts;
+        // ResendIdleFrame() advances the same timeline from the PipeWire main
+        // loop, hence the lock.
+        {
+          std::lock_guard<std::mutex> lk(self->last_frame_mutex_);
+          if (source_ts <= self->last_emit_ts_) {
+            const auto elapsed = std::max(now - self->last_emit_now_, Clock::duration(1));
+            vf.timestamp = self->last_emit_ts_ + elapsed;
+          } else {
+            vf.timestamp = source_ts;
+          }
+          self->last_emit_ts_ = vf.timestamp;
+          self->last_emit_now_ = now;
         }
-        self->last_emit_ts_ = vf.timestamp;
-        self->last_emit_now_ = now;
 
         vf.width = self->width_;
         vf.height = self->height_;
@@ -706,12 +788,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
               vf.stride = stride;
               // No BGRA shadow copy – directly queue hw frame
               handled = true;
-              FrameCallback cb;
-              {
-                std::lock_guard<std::mutex> lock(self->mutex_);
-                cb = self->callback_;
-              }
-              if (cb) cb(vf);
+              self->EmitFrame(std::move(vf));
             }
           }
         }
@@ -728,8 +805,8 @@ class PipeWirePortalCapture : public IDisplayCapture {
                                           : (static_cast<size_t>(stride) * self->height_);
             size_t copy_size = std::min(avail_bytes, min_needed);
             if (copy_size == 0) return;
-            vf.data.resize(copy_size);
-            std::memcpy(vf.data.data(), ptr, copy_size);
+            // assign(), not resize()+memcpy(): resize zero-fills ~22 MB first.
+            vf.data.assign(ptr, ptr + copy_size);
             vf.width = self->width_;
             vf.height = self->height_;
             vf.stride = stride;
@@ -782,12 +859,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
                 LatencyHud::Render(vf);
               }
             }
-            FrameCallback cb;
-            {
-              std::lock_guard<std::mutex> lock(self->mutex_);
-              cb = self->callback_;
-            }
-            if (cb) cb(vf);
+            self->EmitFrame(std::move(vf));
           };
 
           if (sbuf->datas[0].type == SPA_DATA_MemPtr && sbuf->datas[0].data) {
@@ -862,29 +934,55 @@ class PipeWirePortalCapture : public IDisplayCapture {
     uint8_t buffer[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 
+    // Size and framerate must be ranges, not fixed values. GNOME/Mutter
+    // advertises a fixed variable framerate of 0/1 (the real cap is in
+    // maxFramerate) and a fixed size equal to the monitor, so a fixed 60/1
+    // request never intersects and the stream silently gets no format and
+    // no buffers. A range that includes 0/1 matches Mutter, KDE and wlroots.
+    const int fps = target_fps > 0 ? target_fps : 60;
+    auto build_format = [&](enum spa_video_format format) {
+      struct spa_rectangle def_size = SPA_RECTANGLE(1920, 1080);
+      struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
+      struct spa_rectangle max_size = SPA_RECTANGLE(16384, 16384);
+      struct spa_fraction def_rate = SPA_FRACTION(static_cast<uint32_t>(fps), 1);
+      struct spa_fraction min_rate = SPA_FRACTION(0, 1);
+      struct spa_fraction max_rate = SPA_FRACTION(360, 1);
+      return static_cast<const struct spa_pod*>(spa_pod_builder_add_object(
+          &b,
+          SPA_TYPE_OBJECT_Format,
+          SPA_PARAM_EnumFormat,
+          SPA_FORMAT_mediaType,
+          SPA_POD_Id(SPA_MEDIA_TYPE_video),
+          SPA_FORMAT_mediaSubtype,
+          SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+          SPA_FORMAT_VIDEO_format,
+          SPA_POD_Id(format),
+          SPA_FORMAT_VIDEO_size,
+          SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
+          SPA_FORMAT_VIDEO_framerate,
+          SPA_POD_CHOICE_RANGE_Fraction(&def_rate, &min_rate, &max_rate)));
+    };
+
     const struct spa_pod* params[2];
     // Phase 1.2: prefer DMA-BUF NV12 for zero-copy (0 extra GPU copies), fallback to BGRx shm
-    struct spa_video_info_raw info_nv12{};
-    info_nv12.format = SPA_VIDEO_FORMAT_NV12;
-    info_nv12.framerate.num = target_fps > 0 ? target_fps : 60;
-    info_nv12.framerate.denom = 1;
-    info_nv12.size.width = 0;  // let compositor choose
-    info_nv12.size.height = 0;
+    params[0] = build_format(SPA_VIDEO_FORMAT_NV12);
+    params[1] = build_format(SPA_VIDEO_FORMAT_BGRx);
+    if (!params[0] || !params[1]) {
+      LOG_ERROR << "Could not build the PipeWire format request (pod buffer too small)";
+      return;
+    }
 
-    struct spa_video_info_raw info_bgrx{};
-    info_bgrx.format = SPA_VIDEO_FORMAT_BGRx;
-    info_bgrx.framerate.num = target_fps > 0 ? target_fps : 60;
-    info_bgrx.framerate.denom = 1;
-
-    params[0] = spa_format_video_raw_build(&b, SPA_PARAM_EnumFormat, &info_nv12);
-    params[1] = spa_format_video_raw_build(&b, SPA_PARAM_EnumFormat, &info_bgrx);
-
+    // No PW_STREAM_FLAG_RT_PROCESS: that runs the process callback on
+    // PipeWire's realtime data-loop thread, which rtkit caps at 200 ms of CPU
+    // without sleeping (RLIMIT_RTTIME). Copying a 2880x1920 BGRx frame per
+    // callback at 60 fps outran that cap and the kernel SIGKILLed the whole
+    // app mid-cast, with no log line or core dump. The callback runs on this
+    // stream's own main-loop thread instead.
     if (pw_stream_connect(pw_stream_,
                           PW_DIRECTION_INPUT,
                           node_id,
                           static_cast<enum pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |
-                                                            PW_STREAM_FLAG_MAP_BUFFERS |
-                                                            PW_STREAM_FLAG_RT_PROCESS),
+                                                            PW_STREAM_FLAG_MAP_BUFFERS),
                           params,
                           2) < 0) {
       LOG_ERROR << "Failed to connect PipeWire stream to node " << node_id;
@@ -892,10 +990,118 @@ class PipeWirePortalCapture : public IDisplayCapture {
     }
 
     LOG_INFO << "Connected to PipeWire ScreenCast node " << node_id << " @ " << target_fps << "fps";
+
+    // Mutter only produces a buffer when the screen changes, so a still screen
+    // starves the encoder and trips the session's video-stall detector, which
+    // tears the cast down after 5 s. Re-send the last frame while idle, the
+    // same job FramePacer does for X11 and Windows desktop duplication.
+    if (resend_timer_) {
+      pw_loop_destroy_source(pw_main_loop_get_loop(pw_loop_), resend_timer_);
+      resend_timer_ = nullptr;
+    }
+    resend_timer_ = pw_loop_add_timer(
+        pw_main_loop_get_loop(pw_loop_),
+        [](void* data, uint64_t) { static_cast<PipeWirePortalCapture*>(data)->ResendIdleFrame(); },
+        this);
+    if (resend_timer_) {
+      struct timespec period{0, kIdleCheckPeriodNs};
+      pw_loop_update_timer(pw_main_loop_get_loop(pw_loop_), resend_timer_, &period, &period, false);
+    } else {
+      LOG_WARN << "Could not create the idle re-send timer; a still screen may stall the cast";
+    }
+
     if (running_.load()) {
       pw_main_loop_run(pw_loop_);
     }
   }
+
+  // Hands a frame to the session. Frames that own their pixels (BGRx, or an
+  // NV12 CPU copy) are kept so ResendIdleFrame() can repeat them; a DMA-BUF
+  // frame only borrows the PipeWire buffer's fd until the buffer is queued
+  // back, so it is not kept.
+  void EmitFrame(CapturedVideoFrame&& vf) {
+    FrameCallback cb;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cb = callback_;
+    }
+    if (cb) cb(vf);
+
+    // Built outside the lock: this is a full-frame allocation.
+    std::shared_ptr<CapturedVideoFrame> keep;
+    if (!vf.is_dmabuf || vf.dmabuf_fd < 0) {
+      keep = std::make_shared<CapturedVideoFrame>(std::move(vf));
+    }
+    std::lock_guard<std::mutex> lk(last_frame_mutex_);
+    last_emit_ = Clock::now();
+    last_frame_ = std::move(keep);
+  }
+
+  // Runs on the PipeWire main loop. The callback is called with no lock held,
+  // so a slow callback cannot hold up fresh frames or Stop().
+  void ResendIdleFrame() {
+    if (!running_.load() || stream_failed_.load()) return;
+    // Also log from the timer: a compositor that stops sending frames never
+    // runs the process callback, and that silence is what the line is for.
+    MaybeLogFrameStats();
+    const auto now = Clock::now();
+    std::shared_ptr<CapturedVideoFrame> frame;
+    {
+      std::lock_guard<std::mutex> lk(last_frame_mutex_);
+      if (!last_frame_ || now - last_emit_ < kIdleResendAfter) return;
+      // Take a reference rather than copy ~22 MB of pixels ten times a second.
+      // Only this function changes a kept frame, and only its timestamp: it
+      // runs on the same thread as EmitFrame(), which replaces last_frame_
+      // rather than changing it, and Stop() drops last_frame_ only after
+      // joining that thread. So the frame cannot change while the callback
+      // reads it.
+      frame = last_frame_;
+      // Advance the same monotonic timeline fresh frames use, as FramePacer
+      // does, so the receiver keeps playing by RTP time while the screen is
+      // still.
+      const auto elapsed =
+          std::max(now - last_emit_now_, Clock::duration(std::chrono::milliseconds(1)));
+      frame->timestamp = last_emit_ts_ + elapsed;
+      last_emit_ts_ = frame->timestamp;
+      last_emit_now_ = now;
+      last_emit_ = now;
+    }
+    FrameCallback cb;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cb = callback_;
+    }
+    frames_resent_.fetch_add(1);
+    if (cb) cb(*frame);
+  }
+
+  // One line every 10 s: what PipeWire delivered versus what we re-sent, so a
+  // choppy or frozen picture can be traced to the compositor or to us.
+  void MaybeLogFrameStats() {
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+            .count();
+    int64_t last = stats_logged_ms_.load();
+    if (last == 0) {
+      stats_logged_ms_.compare_exchange_strong(last, now_ms);
+      return;
+    }
+    if (now_ms - last < 10'000 || !stats_logged_ms_.compare_exchange_strong(last, now_ms)) return;
+    const double secs = static_cast<double>(now_ms - last) / 1000.0;
+    const uint64_t fresh = frames_fresh_.exchange(0);
+    const uint64_t empty = frames_empty_.exchange(0);
+    const uint64_t resent = frames_resent_.exchange(0);
+    LOG_INFO << "PipeWire capture: " << static_cast<double>(fresh) / secs
+             << " fps from compositor, " << empty << " empty/corrupt buffers skipped, " << resent
+             << " idle re-sends";
+  }
+
+  // Idle re-send cadence: well inside the session's 400 ms stall warning, but
+  // slow enough that a still 2880x1920 screen costs ~10 copies a second
+  // rather than a full 60 fps of re-encodes.
+  static constexpr long kIdleCheckPeriodNs = 50'000'000L;
+  static constexpr std::chrono::milliseconds kIdleResendAfter{100};
+
   std::atomic<bool> running_{false};
   std::atomic<bool> show_cursor_{false};
   std::thread capture_thread_;
@@ -908,6 +1114,24 @@ class PipeWirePortalCapture : public IDisplayCapture {
   struct pw_core* pw_core_ = nullptr;
   struct pw_stream* pw_stream_ = nullptr;
   struct spa_hook stream_listener_{};
+  struct spa_source* resend_timer_ = nullptr;
+
+  // Token from this capture object's own portal session. CastSession makes a
+  // new capture object per cast and reuses it across reconnects, so this is
+  // what lets a reconnect skip the picker without skipping it on a new cast.
+  std::string session_restore_token_;
+  std::string session_restore_token_kind_;
+
+  std::mutex last_frame_mutex_;
+  // The last frame that owns its pixels, kept for idle re-send. Null when
+  // there is none (nothing yet, or the last frame borrowed a DMA-BUF fd).
+  std::shared_ptr<CapturedVideoFrame> last_frame_;
+
+  std::atomic<bool> stream_failed_{false};
+  std::atomic<uint64_t> frames_fresh_{0};
+  std::atomic<uint64_t> frames_empty_{0};
+  std::atomic<uint64_t> frames_resent_{0};
+  std::atomic<int64_t> stats_logged_ms_{0};
 
   int width_ = 0;
   int height_ = 0;
@@ -920,6 +1144,8 @@ class PipeWirePortalCapture : public IDisplayCapture {
   Clock::time_point last_source_ts_{};
   Clock::time_point last_emit_ts_{};
   Clock::time_point last_emit_now_{};
+  // When a frame last reached the session, fresh or re-sent (last_frame_mutex_).
+  Clock::time_point last_emit_{};
 
   // Source tracking: requested_source_ is what the caller asked for;
   // resolved_source_ is what the portal actually gave us (filled from the

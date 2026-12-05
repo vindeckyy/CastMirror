@@ -2,14 +2,14 @@
 
 **Date:** 2026-11-18  
 **Target:** CastMirror v1.0.4 (`castcore` + GTK 4 GUI + WinUI 3 GUI + CLI + Tools)  
-**Test Suite:** Google Test + CTest (<!-- testcount -->271<!-- /testcount --> cases) + WinUI xUnit (`tests/winui/`) + libFuzzer (`tests/fuzz/`) + CI Sanitizers & Soak Gates  
+**Test Suite:** Google Test + CTest (<!-- testcount -->272<!-- /testcount --> cases) + WinUI xUnit (`tests/winui/`) + libFuzzer (`tests/fuzz/`) + CI Sanitizers & Soak Gates  
 
 ---
 
 ## 1. Executive Summary
 
 All phases of the CastMirror implementation plan defined in `ARCHITECTURE.md` have been audited against `v1.0.4`:
-- **Unit & Integration Tests:** <!-- testcount -->271<!-- /testcount --> test cases, counted from the `TEST(`/`TEST_F(`/`TEST_P(` macros in the sources registered in `tests/CMakeLists.txt`. The per-suite table below is verified by `python3 scripts/count_tests.py --check`; run `ctest --test-dir <build> --output-on-failure` for the live pass/fail list.
+- **Unit & Integration Tests:** <!-- testcount -->272<!-- /testcount --> test cases, counted from the `TEST(`/`TEST_F(`/`TEST_P(` macros in the sources registered in `tests/CMakeLists.txt`. The per-suite table below is verified by `python3 scripts/count_tests.py --check`; run `ctest --test-dir <build> --output-on-failure` for the live pass/fail list.
   - **Registered vs. counted is not the same number, by design.** `count_tests.py` counts macros across all platform files in `TEST_SOURCES`; `ctest` reports the cases `gtest_discover_tests` actually compiles and registers on *this* platform. `tests/CMakeLists.txt` removes `test_portal_source.cc` (3 Wayland portal cases) on Windows and `test_wgc_window_source.cc` (5 WGC cases) on non-Windows platforms, and `#ifdef _WIN32` / `#if !defined(_WIN32)` guards select platform-specific cases inside shared files (on Linux, **255** cases register under `ctest --test-dir build-swarm -N`, where `WindowCaptureTest.WindowsOnly` reports `Skipped`). Skipped platform cases are passes, not failures.
 - **Latency Budget:** (historical lab measurements from `docs/bench/baseline.csv` — see Section 3 below)
   - 1080p60 Video Encode Latency: **9.74 ms - 12.48 ms** (Budget <= 16.6 ms) -> **PASSED (baseline)**
@@ -81,14 +81,14 @@ What this run did not cover, and why it matters:
 | `test_c_api.cc` | 12 | C ABI structs, string truncation and NUL-termination contract |
 | `test_device_discovery.cc` | 27 | mDNS TXT parsing, device list, subnet probe |
 | `test_net_platform.cc` | 7 | Interface enumeration, socket init idempotence, error classification |
-| `test_gpu_processor.cc` | 7 | Letterbox geometry, YUV/NV12 conversion correctness, invalid args |
+| `test_gpu_processor.cc` | 8 | Letterbox geometry, YUV/NV12 conversion correctness, invalid args |
 | `test_pixel_convert.cc` | 8 | Half-float, BGRA/RGBA, RGB10A2 unpacking, HDR-to-SDR tone mapping |
 | `test_parser_robustness.cc` | 4 | Fuzz-corpus and mutation robustness for RTCP and mDNS TXT parsers |
 | `test_audio_sessions.cc` | 5 | Per-process audio session enumeration and WASAPI loopback isolation |
 | `test_window_capture.cc` | 5 | Window capture isolation, occlusion rejection, desktop-crop fallback, close handling |
 | `test_audio_capture.cc` | 14 | 10 ms cadence, monotonic timestamps, join-or-detach worker cleanup |
 | `test_wgc_window_source.cc` | 5 | WGC content-instant tracking, missing/negative instant fallback, drift prevention (_WIN32 only) |
-| **Total** | <!-- testcount -->271<!-- /testcount --> | 31 files registered in `tests/CMakeLists.txt` |
+| **Total** | <!-- testcount -->272<!-- /testcount --> | 31 files registered in `tests/CMakeLists.txt` |
 <!-- testsuite:end -->
 
 ---

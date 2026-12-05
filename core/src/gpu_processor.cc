@@ -13,6 +13,31 @@ namespace castcore {
 
 namespace {
 
+// libswscale writes each output row in whole SIMD blocks (8 pixels on x86), so
+// when the fit width is not a multiple of the block it writes a few pixels past
+// the picture. Scaling into the middle of the frame puts those pixels in the
+// right-hand letterbox bar, which shows on the TV as a light stripe along the
+// picture's right edge (4 px for a 3:2 screen, whose fit width is 1620). The
+// callers repaint that bar after every scale.
+//
+// plane_width (bytes) and plane_rows are the plane's real size. The bar is
+// clamped to them and to the stride, so a bad fit rectangle paints less of the
+// bar rather than writing outside the plane.
+void FillBar(uint8_t* plane, int stride, int plane_width, int plane_rows, int row_begin,
+             int row_end, int x_begin, int x_end, uint8_t value) {
+  if (!plane || stride <= 0) return;
+  row_begin = std::max(row_begin, 0);
+  row_end = std::min(row_end, plane_rows);
+  x_begin = std::max(x_begin, 0);
+  x_end = std::min({x_end, plane_width, stride});
+  if (x_begin >= x_end) return;
+  for (int row = row_begin; row < row_end; ++row) {
+    std::memset(plane + static_cast<size_t>(row) * stride + x_begin,
+                value,
+                static_cast<size_t>(x_end - x_begin));
+  }
+}
+
 // swscale converts RGB to YUV with BT.601 coefficients unless told otherwise. A TV
 // decodes HD H.264 as BT.709, so a 601 conversion shifts every colour (reds turn
 // orange-ish, greens go yellow). Use 709 limited range, which is also what the
@@ -197,6 +222,28 @@ bool GpuProcessor::ConvertBgraToYuv420p(const CapturedVideoFrame& src, uint8_t* 
   int dst_strides[4] = {y_stride, u_stride, v_stride, 0};
 
   sws_scale(sws_ctx_, src_slice, src_stride, 0, src_height_, dst_slice, dst_strides);
+  const int bar_x = fit_x_ + fit_w_;
+  const int chroma_w = (dst_width_ + 1) / 2;
+  const int chroma_h = (dst_height_ + 1) / 2;
+  FillBar(dst_y, y_stride, dst_width_, dst_height_, fit_y_, fit_y_ + fit_h_, bar_x, dst_width_, 16);
+  FillBar(dst_u,
+          u_stride,
+          chroma_w,
+          chroma_h,
+          fit_y_ / 2,
+          (fit_y_ + fit_h_) / 2,
+          bar_x / 2,
+          dst_width_ / 2,
+          128);
+  FillBar(dst_v,
+          v_stride,
+          chroma_w,
+          chroma_h,
+          fit_y_ / 2,
+          (fit_y_ + fit_h_) / 2,
+          bar_x / 2,
+          dst_width_ / 2,
+          128);
   return true;
 }
 
@@ -257,6 +304,7 @@ bool GpuProcessor::ConvertBgraToNv12(const CapturedVideoFrame& src, uint8_t* dst
                   src_height_,
                   dst_slice,
                   dst_strides);
+        RepaintNv12RightBar(dst_y, y_stride, dst_uv, uv_stride);
         return true;
       }
       return false;
@@ -296,7 +344,18 @@ bool GpuProcessor::ConvertBgraToNv12(const CapturedVideoFrame& src, uint8_t* dst
   int dst_strides[4] = {y_stride, uv_stride, 0, 0};
 
   sws_scale(sws_ctx_nv12_, src_slice, src_stride, 0, src_height_, dst_slice, dst_strides);
+  RepaintNv12RightBar(dst_y, y_stride, dst_uv, uv_stride);
   return true;
+}
+
+void GpuProcessor::RepaintNv12RightBar(uint8_t* dst_y, int y_stride, uint8_t* dst_uv,
+                                       int uv_stride) const {
+  // NV12 chroma is interleaved U,V per pixel pair: the byte offset equals the pixel x.
+  const int bar_x = fit_x_ + fit_w_;
+  const int uv_w = 2 * ((dst_width_ + 1) / 2);
+  const int uv_h = (dst_height_ + 1) / 2;
+  FillBar(dst_y, y_stride, dst_width_, dst_height_, fit_y_, fit_y_ + fit_h_, bar_x, dst_width_, 16);
+  FillBar(dst_uv, uv_stride, uv_w, uv_h, fit_y_ / 2, (fit_y_ + fit_h_) / 2, bar_x, dst_width_, 128);
 }
 
 bool GpuProcessor::ConvertBgraToYuv420p(const CapturedVideoFrame& src, std::vector<uint8_t>& dst_y,
