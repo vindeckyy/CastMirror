@@ -39,6 +39,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <vector>
 #include <string>
@@ -216,8 +217,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
     }
     {
       std::lock_guard<std::mutex> lk(last_frame_mutex_);
-      last_frame_ = CapturedVideoFrame{};
-      have_last_frame_ = false;
+      last_frame_.reset();
     }
     if (pw_stream_) {
       pw_stream_destroy(pw_stream_);
@@ -617,7 +617,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
         // A buffer can carry no picture: a metadata-only update (size 0) or one
         // the producer flagged corrupted. Encoding it, or keeping it as the
         // idle re-send frame, would put a blank or stale picture on the TV.
-        if (sbuf->n_datas == 0 || !sbuf->datas[0].chunk ||
+        if (sbuf->n_datas == 0 || !sbuf->datas || !sbuf->datas[0].chunk ||
             (sbuf->datas[0].type != SPA_DATA_DmaBuf && sbuf->datas[0].chunk->size == 0) ||
             (sbuf->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
           self->frames_empty_.fetch_add(1);
@@ -967,6 +967,10 @@ class PipeWirePortalCapture : public IDisplayCapture {
     // Phase 1.2: prefer DMA-BUF NV12 for zero-copy (0 extra GPU copies), fallback to BGRx shm
     params[0] = build_format(SPA_VIDEO_FORMAT_NV12);
     params[1] = build_format(SPA_VIDEO_FORMAT_BGRx);
+    if (!params[0] || !params[1]) {
+      LOG_ERROR << "Could not build the PipeWire format request (pod buffer too small)";
+      return;
+    }
 
     // No PW_STREAM_FLAG_RT_PROCESS: that runs the process callback on
     // PipeWire's realtime data-loop thread, which rtkit caps at 200 ms of CPU
@@ -991,6 +995,10 @@ class PipeWirePortalCapture : public IDisplayCapture {
     // starves the encoder and trips the session's video-stall detector, which
     // tears the cast down after 5 s. Re-send the last frame while idle, the
     // same job FramePacer does for X11 and Windows desktop duplication.
+    if (resend_timer_) {
+      pw_loop_destroy_source(pw_main_loop_get_loop(pw_loop_), resend_timer_);
+      resend_timer_ = nullptr;
+    }
     resend_timer_ = pw_loop_add_timer(
         pw_main_loop_get_loop(pw_loop_),
         [](void* data, uint64_t) { static_cast<PipeWirePortalCapture*>(data)->ResendIdleFrame(); },
@@ -1019,40 +1027,52 @@ class PipeWirePortalCapture : public IDisplayCapture {
     }
     if (cb) cb(vf);
 
+    // Built outside the lock: this is a full-frame allocation.
+    std::shared_ptr<CapturedVideoFrame> keep;
+    if (!vf.is_dmabuf || vf.dmabuf_fd < 0) {
+      keep = std::make_shared<CapturedVideoFrame>(std::move(vf));
+    }
     std::lock_guard<std::mutex> lk(last_frame_mutex_);
     last_emit_ = Clock::now();
-    if (vf.is_dmabuf && vf.dmabuf_fd >= 0) {
-      have_last_frame_ = false;
-      return;
-    }
-    last_frame_ = std::move(vf);
-    have_last_frame_ = true;
+    last_frame_ = std::move(keep);
   }
 
-  // Runs on the PipeWire main loop. Lock order: last_frame_mutex_, then mutex_.
+  // Runs on the PipeWire main loop. The callback is called with no lock held,
+  // so a slow callback cannot hold up fresh frames or Stop().
   void ResendIdleFrame() {
     if (!running_.load() || stream_failed_.load()) return;
     // Also log from the timer: a compositor that stops sending frames never
     // runs the process callback, and that silence is what the line is for.
     MaybeLogFrameStats();
     const auto now = Clock::now();
-    std::lock_guard<std::mutex> lk(last_frame_mutex_);
-    if (!have_last_frame_ || now - last_emit_ < kIdleResendAfter) return;
+    std::shared_ptr<CapturedVideoFrame> frame;
+    {
+      std::lock_guard<std::mutex> lk(last_frame_mutex_);
+      if (!last_frame_ || now - last_emit_ < kIdleResendAfter) return;
+      // Take a reference rather than copy ~22 MB of pixels ten times a second.
+      // Only this function changes a kept frame, and only its timestamp: it
+      // runs on the same thread as EmitFrame(), which replaces last_frame_
+      // rather than changing it, and Stop() drops last_frame_ only after
+      // joining that thread. So the frame cannot change while the callback
+      // reads it.
+      frame = last_frame_;
+      // Advance the same monotonic timeline fresh frames use, as FramePacer
+      // does, so the receiver keeps playing by RTP time while the screen is
+      // still.
+      const auto elapsed =
+          std::max(now - last_emit_now_, Clock::duration(std::chrono::milliseconds(1)));
+      frame->timestamp = last_emit_ts_ + elapsed;
+      last_emit_ts_ = frame->timestamp;
+      last_emit_now_ = now;
+      last_emit_ = now;
+    }
     FrameCallback cb;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       cb = callback_;
     }
-    // Advance the same monotonic timeline fresh frames use, as FramePacer
-    // does, so the receiver keeps playing by RTP time while the screen is still.
-    const auto elapsed =
-        std::max(now - last_emit_now_, Clock::duration(std::chrono::milliseconds(1)));
-    last_frame_.timestamp = last_emit_ts_ + elapsed;
-    last_emit_ts_ = last_frame_.timestamp;
-    last_emit_now_ = now;
-    last_emit_ = now;
     frames_resent_.fetch_add(1);
-    if (cb) cb(last_frame_);
+    if (cb) cb(*frame);
   }
 
   // One line every 10 s: what PipeWire delivered versus what we re-sent, so a
@@ -1103,8 +1123,9 @@ class PipeWirePortalCapture : public IDisplayCapture {
   std::string session_restore_token_kind_;
 
   std::mutex last_frame_mutex_;
-  CapturedVideoFrame last_frame_;
-  bool have_last_frame_ = false;
+  // The last frame that owns its pixels, kept for idle re-send. Null when
+  // there is none (nothing yet, or the last frame borrowed a DMA-BUF fd).
+  std::shared_ptr<CapturedVideoFrame> last_frame_;
 
   std::atomic<bool> stream_failed_{false};
   std::atomic<uint64_t> frames_fresh_{0};
