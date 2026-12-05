@@ -338,7 +338,7 @@ Classification uses lowercased mDNS `md` substring matching (`CapabilityModel::E
 
 ## 14. Testing strategy
 
-- **Native C++ Unit & E2E (`tests/`):** Google Test (`castmirror_tests`, <!-- testcount -->271<!-- /testcount --> `TEST`/`TEST_F`/`TEST_P` macros across 31 files in `tests/CMakeLists.txt`; 255 registered CTest cases on Linux, 254 pass + 1 Windows-only skipped).
+- **Native C++ Unit & E2E (`tests/`):** Google Test (`castmirror_tests`, <!-- testcount -->272<!-- /testcount --> `TEST`/`TEST_F`/`TEST_P` macros across 31 files in `tests/CMakeLists.txt`; 255 registered CTest cases on Linux, 254 pass + 1 Windows-only skipped).
 - **WinUI .NET Unit Tests (`tests/winui/`):** xUnit (`CastMirror.Tests.csproj` — `LocalizationTests.cs` & `ServiceTests.cs`) verifying XAML/C#/TSV translation key parity across `de`/`es`/`fr`, `CastCoreBridge` ABI v3 layout/marshaling, `SettingsService`, `DiagnosticsService`, `CrashHandler`, and `UpdateService`.
 - **libFuzzer Harnesses (`tests/fuzz/`):** `fuzz_rtcp_parser` and `fuzz_mdns_parser` built with Clang (`-DCASTMIRROR_BUILD_FUZZERS=ON`).
 - **Sanitizers & Coverage (CI):** Ubuntu ASan+UBSan, Ubuntu TSan (`tests/tsan_suppressions.txt`), Windows Clang UBSan trap mode (`scripts/run_ubsan.ps1`), and `gcovr` coverage (≥55% line threshold on `core/`).
