@@ -2,7 +2,7 @@
 
 This matrix documents real-hardware validation, empirical performance boundaries, firmware targets, and validated streaming parameters across Google Cast hardware generations.
 
-> **Status for 1.0.4.** No real-device soak runs have been recorded in `docs/bench/device_runs/` yet, so every row in the generated matrix below reads `_not measured_`. Releases through 1.0.4 were validated against a simulated receiver, not against physical hardware. Run `scripts/soak_real_device.sh` (which runs `scripts/fetch_cast_appids.sh --check` preflight before driving a physical device) and regenerate with `scripts/render_device_matrix.sh` to populate it.
+> **Status for 1.0.5.** No real-device soak runs have been recorded in `docs/bench/device_runs/` yet, so every row in the generated matrix below reads `_not measured_`. The 1.0.5 Wayland fixes were checked by hand on a GNOME desktop casting to a Chromecast ([#6](https://github.com/vindeckyy/CastMirror/pull/6)); this matrix is still unmeasured. Run `scripts/soak_real_device.sh` (which runs `scripts/fetch_cast_appids.sh --check` preflight before driving a physical device) and regenerate with `scripts/render_device_matrix.sh` to populate it.
 
 ## How to read this table
 

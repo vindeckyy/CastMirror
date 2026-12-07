@@ -82,6 +82,11 @@
          CMakeLists.txt; the date is the HEAD commit date of the tagged
          release, not an invented value. -->
 
+    <release version="1.0.5" date="2026-12-07">
+      <description>
+        <p>Fixes casting from a GNOME Wayland desktop: frames arrive, a still screen no longer ends the cast, window sharing works, and the app is no longer killed mid-cast. A reconnect no longer treats the receiver close as the user ending the cast, and a non-16:9 picture no longer shows a light stripe in the letterbox bar.</p>
+      </description>
+    </release>
     <release version="1.0.4" date="2026-11-18">
       <description>
         <p>Hardens hybrid-graphics VAAPI probing, TLS/RTP/mDNS bounds and concurrency safety, audio/video capture error handling, GTK 4 and WinUI 3 UI lifecycle, and packaging/CI gates.</p>

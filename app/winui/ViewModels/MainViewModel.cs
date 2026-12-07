@@ -465,7 +465,7 @@ namespace CastMirror.ViewModels
         {
             get
             {
-                string version = typeof(MainViewModel).Assembly.GetName().Version?.ToString(3) ?? "1.0.4";
+                string version = typeof(MainViewModel).Assembly.GetName().Version?.ToString(3) ?? "1.0.5";
                 return "v" + version;
             }
         }

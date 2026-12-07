@@ -3,7 +3,7 @@
 All notable changes to CastMirror. Versions follow [Semantic Versioning](https://semver.org/).
 
 
-## Unreleased
+## 1.0.5 - 2026-12-07
 
 ### Fixed
 - Casting on a Wayland desktop sat on "Connecting" and then failed with "Screen share permission denied or timed out", even after the screen was chosen in the system dialog. The PipeWire stream asked for a fixed 60 fps, but GNOME (Mutter) offers a variable frame rate of 0/1 with the real cap in `maxFramerate`, so the formats never intersected and no frame ever arrived. The stream now asks for a frame-rate and size range, and PipeWire stream state changes and errors are logged.

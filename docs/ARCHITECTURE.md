@@ -1,7 +1,7 @@
 # CastMirror: Native Chromecast Display Mirroring
 
-**Date:** 2026-11-18  
-**Version:** 1.0.4  
+**Date:** 2026-12-07  
+**Version:** 1.0.5  
 **Status:** Implemented — Linux GTK 4 + libadwaita desktop app (`castmirror-gui`), Windows WinUI 3 desktop app (`CastMirror.exe` over `castcore.dll`), and cross-platform CLI (`castmirror`) sharing `castcore`.
 
 ---
@@ -24,7 +24,7 @@
 
 **User-visible quality presets:** `Auto` / `High` / `Balanced` / `Smooth` / `Game` / `Cinema`, plus a per-preset video bitrate slider (`1–25 Mbps`).
 
-**Shipping surface (1.0.4):**
+**Shipping surface (1.0.5):**
 - **Linux (`app/gui`, `app/cli`):** GTK 4 (`>= 4.12`) + libadwaita (`>= 1.5`) GUI (`castmirror-gui`) and CLI (`castmirror`) linked statically against `castcore`. Video capture uses **X11** (XRandR monitor crop + MIT-SHM / XComposite + XDamage + XFixes window capture) or **Wayland** (`xdg-desktop-portal` ScreenCast + PipeWire `pw_stream` with DMA-BUF NV12 zero-copy). Audio uses **PulseAudio/PipeWire** default sink monitor (`libpulse`). Video encoding uses **VAAPI** (`h264_vaapi`) with software fallback to **`libx264`** (`superfast`, `zerolatency`, High profile, 0 B-frames) or FFmpeg's H.264 encoder (e.g. `libopenh264` on Fedora `ffmpeg-free`), plus **VP8** (`libvpx`) via CLI `--codec vp8` / config.
 - **Windows (`app/winui`, `app/cli`):** .NET 8 / Windows App SDK 1.6 WinUI 3 client (`CastMirror.exe`) calling `castcore.dll` via P/Invoke (`core/include/castcore/c_api.h`, ABI v3) alongside the native `castmirror.exe` CLI. Video capture uses **DXGI Desktop Duplication** (with `FramePacer` cadence and `pixel_convert.cc` HDR scRGB-to-SDR tone mapping) and **`Windows.Graphics.Capture`** (`WgcWindowSource`) for occluded-free single-window capture (with desktop-crop fallback). Audio uses **WASAPI** loopback including per-process audio isolation (`audio_sessions.cc` + `VAD\Process_Loopback` on Windows 10 2004+). Video encoding uses **Media Foundation** hardware H.264 MFTs (`MediaFoundationVideoEncoder`) with automatic fallback to `FFmpegVideoEncoder` (`libx264`).
 
