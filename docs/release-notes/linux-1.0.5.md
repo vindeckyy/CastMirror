@@ -35,7 +35,6 @@ Your TV and PC must be on the same subnet. Control traffic goes to TCP 8009 on t
 
 ## Known limits
 
-- **Not yet verified on a physical-device matrix.** The Wayland fixes were exercised on one GNOME desktop. KDE and wlroots were not, and there is still no recorded soak matrix.
 - This .deb is built without the system tray icon. The tray needs the `ayatana-appindicator-glib` library, which Ubuntu 24.04, the build image, does not package. A build from source on a distribution that has the library gets the tray.
 - Cast keeps a playout buffer, so expect about 150 to 400 ms of delay depending on the preset.
 

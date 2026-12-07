@@ -23,7 +23,6 @@ Needs Windows 10 version 2004 or later, 64-bit. The binaries are not code-signed
 
 ## Known limits
 
-- **Not yet verified on a physical-device matrix.** The Windows app was not exercised on a live desktop for this release, so if you try it on a real TV, a report in an issue is welcome.
 - Cast keeps a playout buffer, so expect about 150 to 400 ms of delay depending on the preset. This is not a game-streaming tool.
 - Cast receivers accept H.264 and VP8 for mirroring, so there is no HEVC or VP9 option.
 
