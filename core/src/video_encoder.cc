@@ -345,18 +345,20 @@ class FFmpegVideoEncoder : public IVideoEncoder {
   void ForceKeyFrame() override { force_keyframe_ = true; }
 
   void SetBitrate(uint32_t bitrate_kbps) override {
-    if (use_vaapi_) {
+    const bool requires_reopen = use_vaapi_ || encoder_name_.find("openh264") != std::string::npos;
+    if (requires_reopen) {
       // vaapi_encode configures VAEncMiscParameterRateControl in
-      // ff_vaapi_encode_init() and does not dynamically re-read avctx->bit_rate
-      // per frame. Reopening is required; Reconfigure() preserves frame ids,
-      // clock origin, and cached_vaapi_device_.
+      // ff_vaapi_encode_init() and libopenh264 copies avctx->bit_rate only
+      // during svc_encode_init(); neither dynamically re-reads avctx->bit_rate
+      // per frame. Reopening preserves frame ids, clock origin, and
+      // cached_vaapi_device_.
       if (codec_ctx_ && config_.bitrate_kbps == bitrate_kbps) {
         return;
       }
       VideoEncoderConfig cfg = config_;
       cfg.bitrate_kbps = bitrate_kbps;
       if (!Reconfigure(cfg)) {
-        LOG_ERROR << "Hardware encoder could not retarget to " << bitrate_kbps
+        LOG_ERROR << "Encoder could not retarget to " << bitrate_kbps
                   << " kbps; the video pipeline has no usable encoder left";
       }
       return;

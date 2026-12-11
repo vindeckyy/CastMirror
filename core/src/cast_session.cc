@@ -943,10 +943,12 @@ bool CastSession::StartStreamingMedia() {
     StopMediaPipeline();
     return false;
   }
-  LOG_INFO << "Video encoder: " << video_encoder->EncoderName();
-  const bool is_vaapi_encoder = video_encoder->EncoderName().find("vaapi") != std::string::npos;
-  adaptive_controller_.SetBitrateChangeHysteresis(is_vaapi_encoder ? 20 : 0,
-                                                  is_vaapi_encoder ? 15000 : 0);
+  const std::string video_encoder_name = video_encoder->EncoderName();
+  LOG_INFO << "Video encoder: " << video_encoder_name;
+  const bool reopens_on_bitrate_change = video_encoder_name.find("vaapi") != std::string::npos ||
+                                         video_encoder_name.find("openh264") != std::string::npos;
+  adaptive_controller_.SetBitrateChangeHysteresis(reopens_on_bitrate_change ? 20 : 0,
+                                                  reopens_on_bitrate_change ? 15000 : 0);
 
   // Share a single clock origin between audio and video so RTP timestamps
   // for both streams reference the same absolute time. Without this, each

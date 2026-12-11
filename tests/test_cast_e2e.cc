@@ -916,8 +916,8 @@ class VerifierVideoDecoder {
     }
     has_keys_ = false;
     pending_meta_.clear();
-    decoded_fids_.clear();
-    has_decoded_fid_ = false;
+    submitted_fids_.clear();
+    has_submitted_fid_ = false;
     prev_was_flash_ = false;
   }
 
@@ -950,8 +950,8 @@ class VerifierVideoDecoder {
   void Process(const VerifierCompletedFrame& frame, VerifierDecodeMetrics* metrics,
                std::mutex* metrics_mutex) {
     if (!has_keys_ || !codec_ctx_ || !packet_ || !frame_ || !metrics || !metrics_mutex) return;
-    if (!frame.is_key_frame && has_decoded_fid_) {
-      if (decoded_fids_.find(frame.referenced_frame_id) == decoded_fids_.end()) {
+    if (!frame.is_key_frame && has_submitted_fid_) {
+      if (submitted_fids_.find(frame.referenced_frame_id) == submitted_fids_.end()) {
         std::lock_guard<std::mutex> lock(*metrics_mutex);
         metrics->video_missing_ref_frames++;
       }
@@ -991,6 +991,20 @@ class VerifierVideoDecoder {
       std::lock_guard<std::mutex> lock(*metrics_mutex);
       metrics->video_decode_failures++;
       return;
+    }
+    // Track reference availability at decoder submission time so decoders with
+    // >=1-frame internal buffering (e.g. libopenh264) never report false misses.
+    submitted_fids_.insert(frame.frame_id);
+    has_submitted_fid_ = true;
+    if (submitted_fids_.size() > 512) {
+      const uint32_t cutoff = frame.frame_id > 256 ? frame.frame_id - 256 : 0;
+      for (auto it = submitted_fids_.begin(); it != submitted_fids_.end();) {
+        if (*it < cutoff) {
+          it = submitted_fids_.erase(it);
+        } else {
+          ++it;
+        }
+      }
     }
     DrainFrames(metrics, metrics_mutex);
   }
@@ -1044,21 +1058,6 @@ class VerifierVideoDecoder {
         found = true;
       }
 
-      if (found) {
-        decoded_fids_.insert(matched.frame_id);
-        has_decoded_fid_ = true;
-        if (decoded_fids_.size() > 512) {
-          const uint32_t cutoff = matched.frame_id > 256 ? matched.frame_id - 256 : 0;
-          for (auto it = decoded_fids_.begin(); it != decoded_fids_.end();) {
-            if (*it < cutoff) {
-              it = decoded_fids_.erase(it);
-            } else {
-              ++it;
-            }
-          }
-        }
-      }
-
       const double mean_y = ComputeDecodedMeanLuma(frame_);
       const bool is_flash = (mean_y > kFlashLumaThreshold);
       const bool new_flash = (is_flash && !prev_was_flash_ && found);
@@ -1088,8 +1087,8 @@ class VerifierVideoDecoder {
   std::array<uint8_t, 16> aes_key_{};
   std::array<uint8_t, 16> aes_iv_mask_{};
   std::deque<PendingMeta> pending_meta_;
-  std::unordered_set<uint32_t> decoded_fids_;
-  bool has_decoded_fid_ = false;
+  std::unordered_set<uint32_t> submitted_fids_;
+  bool has_submitted_fid_ = false;
   bool prev_was_flash_ = false;
 };
 

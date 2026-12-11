@@ -62,16 +62,38 @@ class SyntheticAudioCapture : public IAudioCapture {
  private:
   void CaptureLoop() {
     // 10ms frame size = 480 samples @ 48kHz
-    int samples_per_frame = sample_rate_ / 100;
-    auto frame_duration = std::chrono::microseconds(10000);
+    const int samples_per_frame = std::max(1, sample_rate_ / 100);
+    const auto frame_duration = std::chrono::microseconds(
+        std::max<int64_t>(1, (1000000LL * samples_per_frame) / std::max(sample_rate_, 1)));
     double phase = 0.0;
     double freq = 440.0;  // 440 Hz standard A tone (very low volume for testing)
     double phase_increment = 2.0 * M_PI * freq / sample_rate_;
 
     std::vector<int16_t> pcm_buf(samples_per_frame * channels_);
+    auto next_tick = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_emitted_ts{};
+    bool has_emitted = false;
 
     while (running_.load()) {
-      auto start_time = std::chrono::steady_clock::now();
+      const auto now = std::chrono::steady_clock::now();
+      if (next_tick > now) {
+        std::this_thread::sleep_until(next_tick);
+        if (!running_.load()) break;
+      } else if (now - next_tick > std::chrono::milliseconds(100)) {
+        // Long host stall (>100 ms): re-anchor to wall clock instead of bursting
+        // stale frames; AudioEncoder skips RTP cleanly when gaps exceed 30 ms.
+        next_tick = now;
+      }
+
+      // Stamp the scheduled sample-grid instant so kernel timer-slack overshoots
+      // never accumulate drift against AudioEncoder's fixed sample-count RTP.
+      auto frame_ts = next_tick;
+      if (has_emitted && frame_ts <= last_emitted_ts) {
+        frame_ts = last_emitted_ts + std::chrono::microseconds(1);
+      }
+      last_emitted_ts = frame_ts;
+      has_emitted = true;
+      next_tick += frame_duration;
 
       for (int i = 0; i < samples_per_frame; ++i) {
         // Low amplitude ~5% volume
@@ -87,7 +109,7 @@ class SyntheticAudioCapture : public IAudioCapture {
       af.sample_rate = sample_rate_;
       af.channels = channels_;
       af.samples_per_channel = samples_per_frame;
-      af.timestamp = start_time;
+      af.timestamp = frame_ts;
       af.pcm_data.resize(pcm_buf.size() * sizeof(int16_t));
       std::memcpy(af.pcm_data.data(), pcm_buf.data(), af.pcm_data.size());
 
@@ -98,12 +120,6 @@ class SyntheticAudioCapture : public IAudioCapture {
       }
       if (cb) {
         cb(af);
-      }
-
-      auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - start_time);
-      if (elapsed < frame_duration) {
-        std::this_thread::sleep_for(frame_duration - elapsed);
       }
     }
   }
