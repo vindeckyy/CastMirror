@@ -273,9 +273,8 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
   // — NACKs alone with 0% loss means retransmissions are working and the
   // network is recovering, so don't panic.
   if (!enabled_) {
-    if (encode_squeeze &&
-        (last_encode_disabled_warn_.time_since_epoch().count() == 0 ||
-         now - last_encode_disabled_warn_ >= std::chrono::seconds(30))) {
+    if (encode_squeeze && (last_encode_disabled_warn_.time_since_epoch().count() == 0 ||
+                           now - last_encode_disabled_warn_ >= std::chrono::seconds(30))) {
       last_encode_disabled_warn_ = now;
       LOG_WARN << "Encoder pipeline is at " << std::lround(last_encode_utilization_ * 100.0)
                << "% of the frame budget but adaptive quality is off; the picture can stutter. "
@@ -359,9 +358,8 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
       current_rung_idx_ = next;
       current_bitrate_kbps_ = ladder_[next].bitrate_kbps;
       apply_caps();
-      current_resolution_ = {
-          std::min(ladder_[next].resolution.width, max_encode_width_) & ~1,
-          std::min(ladder_[next].resolution.height, max_encode_height_) & ~1};
+      current_resolution_ = {std::min(ladder_[next].resolution.width, max_encode_width_) & ~1,
+                             std::min(ladder_[next].resolution.height, max_encode_height_) & ~1};
       current_framerate_ = std::min(ladder_[next].framerate, initial_framerate_);
       // This machine has now proven it cannot encode a larger frame at the
       // session's cadence. Keep that as a session ceiling: without it the

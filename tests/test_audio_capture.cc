@@ -343,9 +343,9 @@ TEST(AudioCaptureTest, PulseCaptureDeliversTenMillisecondFramesAndStops) {
         f.pcm_data.size() != 480u * 2u * sizeof(int16_t)) {
       bad_shape = true;
     }
-    const int64_t ts_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                              f.timestamp.time_since_epoch())
-                              .count();
+    const int64_t ts_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(f.timestamp.time_since_epoch())
+            .count();
     const int64_t previous = last_ts_us.exchange(ts_us);
     if (previous != 0 && ts_us <= previous) {
       backwards_steps.fetch_add(1);
@@ -359,7 +359,6 @@ TEST(AudioCaptureTest, PulseCaptureDeliversTenMillisecondFramesAndStops) {
   EXPECT_FALSE(capture->IsCapturing());
   EXPECT_GT(frames.load(), 50) << "a live monitor must deliver ten frames per 100 ms";
   EXPECT_FALSE(bad_shape.load());
-  EXPECT_EQ(backwards_steps.load(), 0)
-      << "the emitted audio timeline must never step backwards";
+  EXPECT_EQ(backwards_steps.load(), 0) << "the emitted audio timeline must never step backwards";
 }
 #endif

@@ -52,8 +52,7 @@ DeviceCapabilities CapabilityModel::Evaluate(const CastDevice& device) {
              model.find("streamer") != std::string::npos ||
              model.find("android tv") != std::string::npos ||
              model.find("bravia") != std::string::npos ||
-             model.find("gzrnl") != std::string::npos ||
-             model.find("g3myx") != std::string::npos ||
+             model.find("gzrnl") != std::string::npos || model.find("g3myx") != std::string::npos ||
              model.find("xr-55a80j") != std::string::npos) {
     caps.device_family = "Chromecast with Google TV";
     caps.max_resolution = {3840, 2160};

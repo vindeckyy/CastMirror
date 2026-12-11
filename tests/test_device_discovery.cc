@@ -221,8 +221,9 @@ TEST(DeviceDiscoveryTest, ParseFromMdnsDataRejectsNonDecimalCapabilities) {
             kDefaultCaps);
   EXPECT_EQ(DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=5x"}).capabilities,
             kDefaultCaps);
-  EXPECT_EQ(DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=4294967296"}).capabilities,
-            kDefaultCaps);
+  EXPECT_EQ(
+      DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=4294967296"}).capabilities,
+      kDefaultCaps);
   EXPECT_EQ(DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=37"}).capabilities, 37u);
 }
 

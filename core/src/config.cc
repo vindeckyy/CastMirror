@@ -165,12 +165,9 @@ void ConfigReadString(const nlohmann::json& j, const char* key, std::string* out
 
 int SessionPresetDefaultDelayMs(QualityPreset preset) {
   switch (preset) {
-    case QualityPreset::kGame:
-      return 150;  // the preset's whole point is a short buffer
-    case QualityPreset::kCinema:
-      return 400;
-    default:
-      return 0;
+    case QualityPreset::kGame: return 150;  // the preset's whole point is a short buffer
+    case QualityPreset::kCinema: return 400;
+    default: return 0;
   }
 }
 

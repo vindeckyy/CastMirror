@@ -180,8 +180,7 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
     return false;
   }
 
-  if (!state_machine_.TransitionTo(SessionState::kConnecting,
-                                   "Connecting to " + device.name)) {
+  if (!state_machine_.TransitionTo(SessionState::kConnecting, "Connecting to " + device.name)) {
     // The only state that refuses kConnecting is Stopping: another thread is
     // already unwinding this cast (IsActive() is false there, so the check
     // above let us in). Fail before the capture backend is created — on
@@ -392,8 +391,7 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
     Stop();
     return false;
   }
-  if (!state_machine_.TransitionTo(SessionState::kStreaming,
-                                   "Your display is on " + device.name)) {
+  if (!state_machine_.TransitionTo(SessionState::kStreaming, "Your display is on " + device.name)) {
     // A Stop() or a fatal failure moved the machine out from under this Start()
     // between the check above and here (Idle/Stopping/Failed refuse
     // kStreaming). Reporting success would leave a live pipeline and a dead
@@ -557,9 +555,8 @@ bool CastSession::NegotiateControlPlane() {
   int offer_max_kbps = offer_stats.bitrate_kbps;
   if (bitrate_override_kbps_ > 0) {
     const auto caps = CapabilityModel::Evaluate(target_device_);
-    offer_max_kbps =
-        std::max(offer_max_kbps,
-                 static_cast<int>(std::min(bitrate_override_kbps_, caps.max_bitrate_kbps)));
+    offer_max_kbps = std::max(
+        offer_max_kbps, static_cast<int>(std::min(bitrate_override_kbps_, caps.max_bitrate_kbps)));
   }
   std::string offer_json = MirroringNegotiator::CreateOfferJson(offer_seq_num,
                                                                 offer_stats,
@@ -1004,13 +1001,11 @@ void CastSession::EvaluateEncodePressure() {
   // behind. Only the part of the drop count that fills a frame deficit against
   // the window's expected frames is real pressure.
   const uint64_t expected_frames = static_cast<uint64_t>(target_fps) * 2;
-  const uint64_t deficit =
-      expected_frames > encoded_delta ? expected_frames - encoded_delta : 0;
-  const double dropped_fraction =
-      expected_frames > 0
-          ? static_cast<double>(std::min(dropped_delta, deficit)) /
-                static_cast<double>(expected_frames)
-          : 0.0;
+  const uint64_t deficit = expected_frames > encoded_delta ? expected_frames - encoded_delta : 0;
+  const double dropped_fraction = expected_frames > 0
+                                      ? static_cast<double>(std::min(dropped_delta, deficit)) /
+                                            static_cast<double>(expected_frames)
+                                      : 0.0;
 
   adaptive_controller_.ReportEncodeUtilization(utilization, dropped_fraction);
 }
@@ -1536,10 +1531,9 @@ void CastSession::AdaptationLoop() {
       std::lock_guard<std::mutex> elock(video_encoder_mutex_);
       if (video_encoder_) {
         const VideoEncoderConfig enc_cfg = video_encoder_->GetConfig();
-        const bool geometry_changed =
-            enc_cfg.width != (updated.current_resolution.width & ~1) ||
-            enc_cfg.height != (updated.current_resolution.height & ~1) ||
-            enc_cfg.framerate != updated.current_framerate;
+        const bool geometry_changed = enc_cfg.width != (updated.current_resolution.width & ~1) ||
+                                      enc_cfg.height != (updated.current_resolution.height & ~1) ||
+                                      enc_cfg.framerate != updated.current_framerate;
         const bool bitrate_changed = enc_cfg.bitrate_kbps != updated.bitrate_kbps;
         if (geometry_changed) {
           VideoEncoderConfig new_cfg = enc_cfg;
@@ -1581,8 +1575,7 @@ void CastSession::AdaptationLoop() {
         encode_times_count_ = 0;
         encode_times_pos_ = 0;
       }
-      encoded_frames_at_pressure_eval_ =
-          encoded_frames_total_.load(std::memory_order_relaxed);
+      encoded_frames_at_pressure_eval_ = encoded_frames_total_.load(std::memory_order_relaxed);
       dropped_frames_at_pressure_eval_ =
           video_frames_dropped_capture_.load(std::memory_order_relaxed);
 
@@ -1929,8 +1922,8 @@ void CastSession::Stop() {
     } else if (cur == SessionState::kStopping) {
       // The matrix can never refuse a transition to Failed, so there is no
       // fallback arm to report.
-      state_machine_.TransitionTo(
-          SessionState::kFailed, reason.empty() ? "Connection lost — tap Cast to retry" : reason);
+      state_machine_.TransitionTo(SessionState::kFailed,
+                                  reason.empty() ? "Connection lost — tap Cast to retry" : reason);
     } else {
       state_machine_.TransitionTo(SessionState::kFailed,
                                   reason.empty() ? "Connection lost — tap Cast to retry" : reason);

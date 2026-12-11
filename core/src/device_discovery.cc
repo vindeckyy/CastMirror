@@ -708,8 +708,7 @@ void DeviceDiscovery::RemoveDevice(const std::string& device_id) {
   DeliverDevices(cb);
 }
 
-void DeviceDiscovery::RemoveMdnsDeviceByAnnouncement(const std::string& id,
-                                                     const std::string& ip) {
+void DeviceDiscovery::RemoveMdnsDeviceByAnnouncement(const std::string& id, const std::string& ip) {
   DevicesCallback cb;
 
   {
@@ -1213,8 +1212,8 @@ void DeviceDiscovery::DiscoveryLoop() {
       stable_rounds = 0;
       have_round_snapshot = false;
     }
-    if (fd >= 0 && (forced || now - last_mdns_query >=
-                                      (settled ? kSettledQueryPeriod : kQueryPeriod))) {
+    if (fd >= 0 &&
+        (forced || now - last_mdns_query >= (settled ? kSettledQueryPeriod : kQueryPeriod))) {
       SendMdnsQuery(fd);
       last_mdns_query = now;
 

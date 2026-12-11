@@ -666,12 +666,7 @@ void CastTransport::ReceiveLoop() {
       // POLLERR immediately until a read consumes sk_err. Drain it, then wait
       // instead of re-polling in a spin.
       if (pfd.revents & POLLERR) {
-        recvfrom(socket_fd_,
-                 reinterpret_cast<char*>(buffer),
-                 sizeof(buffer),
-                 0,
-                 nullptr,
-                 nullptr);
+        recvfrom(socket_fd_, reinterpret_cast<char*>(buffer), sizeof(buffer), 0, nullptr, nullptr);
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
@@ -775,8 +770,9 @@ void CastTransport::ReceiveLoop() {
         std::lock_guard<std::mutex> clock(cache_mutex_);
         if (video_ssrc_ != 0) {
           video_nacks = static_cast<size_t>(std::count_if(
-              feedback.nacks.begin(), feedback.nacks.end(),
-              [this](const PacketNack& nack) { return nack.ssrc == video_ssrc_; }));
+              feedback.nacks.begin(), feedback.nacks.end(), [this](const PacketNack& nack) {
+                return nack.ssrc == video_ssrc_;
+              }));
         }
       }
       if (video_nacks >= 16) {

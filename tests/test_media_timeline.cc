@@ -139,8 +139,7 @@ TEST(MediaTimelineTest, FastCaptureClockShortensTheStep) {
   for (int i = 0; i < 9999; ++i) {
     timeline.Next();
   }
-  const auto elapsed_us =
-      std::chrono::duration_cast<us>(timeline.Peek() - t0).count();
+  const auto elapsed_us = std::chrono::duration_cast<us>(timeline.Peek() - t0).count();
   EXPECT_GE(elapsed_us, 99989000);
   EXPECT_LE(elapsed_us, 99991000);
 }

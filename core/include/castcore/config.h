@@ -102,7 +102,7 @@ struct SessionOverrides {
   std::optional<VideoCodec> video_codec;
   std::optional<uint32_t> video_bitrate_kbps;  // unset or 0 = the preset's bitrate
   std::optional<int> target_delay_ms;  // unset or <= 0 = the configured delay, except
-                                       // Game (150 ms) and Cinema (400 ms), which pin it
+  // Game (150 ms) and Cinema (400 ms), which pin it
   std::optional<int> capture_fps;  // unset or <= 0 = follow the display
   std::optional<bool> verify_device_cert;
   std::optional<CaptureSource> source;

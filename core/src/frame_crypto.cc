@@ -16,8 +16,7 @@ FrameCrypto::~FrameCrypto() {
   OPENSSL_cleanse(cast_iv_mask_.data(), cast_iv_mask_.size());
 }
 
-bool FrameCrypto::Crypt(uint32_t frame_id, const uint8_t* in, size_t in_len,
-                        uint8_t* out) const {
+bool FrameCrypto::Crypt(uint32_t frame_id, const uint8_t* in, size_t in_len, uint8_t* out) const {
   if (in_len == 0) return true;  // nothing to transform
   if (!in || !out) return false;
   if (in_len > static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -48,8 +47,8 @@ bool FrameCrypto::Crypt(uint32_t frame_id, const uint8_t* in, size_t in_len,
     // out is exactly in_len bytes and must not be written past its end if the
     // cipher is ever changed to a padded block mode.
     uint8_t final_buf[EVP_MAX_BLOCK_LENGTH] = {};
-    ok = EVP_EncryptInit_ex(ctx, EVP_aes_128_ctr(), nullptr, aes_key_.data(),
-                            aes_nonce.data()) == 1 &&
+    ok = EVP_EncryptInit_ex(ctx, EVP_aes_128_ctr(), nullptr, aes_key_.data(), aes_nonce.data()) ==
+             1 &&
          EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 &&
          EVP_EncryptUpdate(ctx, out, &out_len, in, static_cast<int>(in_len)) == 1 &&
          EVP_EncryptFinal_ex(ctx, final_buf, &final_len) == 1 && final_len == 0;
@@ -66,13 +65,11 @@ bool FrameCrypto::Crypt(uint32_t frame_id, const uint8_t* in, size_t in_len,
   return ok;
 }
 
-bool FrameCrypto::Encrypt(uint32_t frame_id, const uint8_t* in, size_t in_len,
-                          uint8_t* out) const {
+bool FrameCrypto::Encrypt(uint32_t frame_id, const uint8_t* in, size_t in_len, uint8_t* out) const {
   return Crypt(frame_id, in, in_len, out);
 }
 
-bool FrameCrypto::Decrypt(uint32_t frame_id, const uint8_t* in, size_t in_len,
-                          uint8_t* out) const {
+bool FrameCrypto::Decrypt(uint32_t frame_id, const uint8_t* in, size_t in_len, uint8_t* out) const {
   return Crypt(frame_id, in, in_len, out);
 }
 

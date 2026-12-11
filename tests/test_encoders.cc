@@ -757,5 +757,6 @@ TEST(EncoderTest, OddRequestedWidthStillProducesFrames) {
       produced = true;
     }
   }
-  EXPECT_TRUE(produced) << "odd width must encode at the rounded-down even size, not drop every frame";
+  EXPECT_TRUE(produced)
+      << "odd width must encode at the rounded-down even size, not drop every frame";
 }

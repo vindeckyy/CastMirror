@@ -325,12 +325,15 @@ TEST(ConfigTest, PresetDerivedDelayIsNotPersistedOverTheUsersChoice) {
   EXPECT_TRUE(ShouldPersistTargetDelayMs(explicit_opts));
 
   // End to end on the persistence rule: a Game cast leaves 260 alone.
-  if (ShouldPersistTargetDelayMs(game_opts)) store.Mutable().target_delay_ms = game_opts.target_delay_ms;
+  if (ShouldPersistTargetDelayMs(game_opts))
+    store.Mutable().target_delay_ms = game_opts.target_delay_ms;
   EXPECT_EQ(store.Get().target_delay_ms, 260);
   // A Balanced cast with the config's own value is a no-op too.
-  if (ShouldPersistTargetDelayMs(balanced)) store.Mutable().target_delay_ms = balanced.target_delay_ms;
+  if (ShouldPersistTargetDelayMs(balanced))
+    store.Mutable().target_delay_ms = balanced.target_delay_ms;
   EXPECT_EQ(store.Get().target_delay_ms, 260);
   // A hand-set 320 does move it.
-  if (ShouldPersistTargetDelayMs(explicit_opts)) store.Mutable().target_delay_ms = explicit_opts.target_delay_ms;
+  if (ShouldPersistTargetDelayMs(explicit_opts))
+    store.Mutable().target_delay_ms = explicit_opts.target_delay_ms;
   EXPECT_EQ(store.Get().target_delay_ms, 320);
 }

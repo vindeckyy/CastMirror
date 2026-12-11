@@ -1014,9 +1014,8 @@ class PipeWirePortalCapture : public IDisplayCapture {
             if (uv.type == SPA_DATA_MemPtr && uv.data) {
               const size_t uv_max = static_cast<size_t>(uv.maxsize);
               uv_ptr = static_cast<const uint8_t*>(uv.data) + uv_off;
-              uv_avail = uv.chunk && uv.chunk->size > 0
-                             ? static_cast<size_t>(uv.chunk->size)
-                             : (uv_max > uv_off ? uv_max - uv_off : 0);
+              uv_avail = uv.chunk && uv.chunk->size > 0 ? static_cast<size_t>(uv.chunk->size)
+                                                        : (uv_max > uv_off ? uv_max - uv_off : 0);
             } else if ((uv.type == SPA_DATA_MemFd || uv.type == SPA_DATA_DmaBuf) && uv.fd >= 0) {
               const size_t uv_chunk = uv.chunk ? static_cast<size_t>(uv.chunk->size) : 0;
               uv_map_size = uv.maxsize ? uv.maxsize : (uv_off + uv_chunk);
@@ -1293,8 +1292,8 @@ class PipeWirePortalCapture : public IDisplayCapture {
     const uint64_t throttled = frames_throttled_.exchange(0);
     const uint64_t resent = frames_resent_.exchange(0);
     LOG_INFO << "PipeWire capture: " << static_cast<double>(fresh) / secs
-             << " fps from compositor, " << empty << " empty/corrupt buffers skipped, "
-             << throttled << " over target fps dropped, " << resent << " idle re-sends";
+             << " fps from compositor, " << empty << " empty/corrupt buffers skipped, " << throttled
+             << " over target fps dropped, " << resent << " idle re-sends";
   }
 
   // Idle re-send cadence: well inside the session's 400 ms stall warning, but

@@ -106,21 +106,21 @@ class LogMessage {
 // Each macro asks ShouldLog() first, so a filtered line costs one atomic load
 // instead of an ostringstream plus a lock. The empty `{}` keeps a caller's
 // trailing `else` bound to its own `if`.
-#define LOG_DEBUG                                                              \
-  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kDebug)) {              \
-  } else                                                                       \
+#define LOG_DEBUG \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kDebug)) { \
+  } else \
     castcore::LogMessage(castcore::LogLevel::kDebug, __FILE__, __LINE__)
-#define LOG_INFO                                                               \
-  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kInfo)) {               \
-  } else                                                                       \
+#define LOG_INFO \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kInfo)) { \
+  } else \
     castcore::LogMessage(castcore::LogLevel::kInfo, __FILE__, __LINE__)
-#define LOG_WARN                                                               \
-  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kWarn)) {               \
-  } else                                                                       \
+#define LOG_WARN \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kWarn)) { \
+  } else \
     castcore::LogMessage(castcore::LogLevel::kWarn, __FILE__, __LINE__)
-#define LOG_ERROR                                                              \
-  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kError)) {              \
-  } else                                                                       \
+#define LOG_ERROR \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kError)) { \
+  } else \
     castcore::LogMessage(castcore::LogLevel::kError, __FILE__, __LINE__)
 
 #endif  // CASTCORE_LOGGER_H_

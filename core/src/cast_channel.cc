@@ -456,8 +456,8 @@ bool CastChannel::SendRawPacket(const uint8_t* data, size_t length) {
     // loops already retry the same conditions; do the same here, and give up
     // only once the channel is stopping or the peer has ignored us for longer
     // than the retry budget.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(kWriteRetryBudgetMs);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kWriteRetryBudgetMs);
     size_t total_written = 0;
     while (total_written < length) {
       int ret = SSL_write(ssl_, data + total_written, static_cast<int>(length - total_written));
@@ -792,8 +792,7 @@ void CastChannel::ReceiveLoop() {
     while (header_read < 4) {
       int ret = SSL_read(ssl_, len_buf + header_read, static_cast<int>(4 - header_read));
       if (ret <= 0) {
-        if (should_stop_.load() || !is_connected_.load() ||
-            generation_.load() != my_generation) {
+        if (should_stop_.load() || !is_connected_.load() || generation_.load() != my_generation) {
           return;
         }
         int err = SSL_get_error(ssl_, ret);
@@ -840,8 +839,7 @@ void CastChannel::ReceiveLoop() {
       int ret =
           SSL_read(ssl_, payload_buf.data() + body_read, static_cast<int>(msg_len - body_read));
       if (ret <= 0) {
-        if (should_stop_.load() || !is_connected_.load() ||
-            generation_.load() != my_generation) {
+        if (should_stop_.load() || !is_connected_.load() || generation_.load() != my_generation) {
           return;
         }
         int err = SSL_get_error(ssl_, ret);
@@ -922,8 +920,8 @@ void CastChannel::ReceiveLoop() {
       // and makes an otherwise good message unparseable. Tolerate a stray
       // frame, give up on a stream of them.
       ++undecodable_frames;
-      LOG_WARN << "Undecodable CastMessage: " << msg_len << " bytes ("
-               << undecodable_frames << " in a row)";
+      LOG_WARN << "Undecodable CastMessage: " << msg_len << " bytes (" << undecodable_frames
+               << " in a row)";
       if (undecodable_frames >= kMaxConsecutiveUndecodableFrames) {
         is_connected_ = false;
         NotifyDisconnected("Undecodable cast message");
@@ -940,8 +938,7 @@ void CastChannel::HeartbeatLoop() {
   while (!should_stop_.load() && is_connected_.load() && generation_.load() == my_generation) {
     // 40 x 50ms = 2.0 seconds
     for (int i = 0; i < 40; ++i) {
-      if (should_stop_.load() || !is_connected_.load() ||
-          generation_.load() != my_generation) {
+      if (should_stop_.load() || !is_connected_.load() || generation_.load() != my_generation) {
         return;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));

@@ -127,9 +127,9 @@ void SettingsTab::BuildUi() {
   adw_combo_row_set_model(ADW_COMBO_ROW(audio_quality_row_), G_LIST_MODEL(string_list));
   g_object_unref(string_list);
   const int audio_idx = AudioBitrateToComboIndex(cfg.audio_bitrate_bps);
-  adw_combo_row_set_selected(ADW_COMBO_ROW(audio_quality_row_),
-                             audio_idx < 0 ? GTK_INVALID_LIST_POSITION
-                                           : static_cast<guint>(audio_idx));
+  adw_combo_row_set_selected(
+      ADW_COMBO_ROW(audio_quality_row_),
+      audio_idx < 0 ? GTK_INVALID_LIST_POSITION : static_cast<guint>(audio_idx));
   adw_preferences_group_add(audio_group, audio_quality_row_);
 
   // 3. Latency & buffering

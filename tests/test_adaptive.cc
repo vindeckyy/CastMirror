@@ -1015,7 +1015,8 @@ TEST(AdaptiveTest, SecondCongestionCeilingHoldsForItsFullCleanWindow) {
   tick(lossy);
   ASSERT_EQ(adaptive.GetCurrentLadderIndex(), 6);
   // Ten clean ticks lift it, which is exactly what leaves the counter at its limit.
-  for (int i = 0; i < 10; ++i) clean_tick();
+  for (int i = 0; i < 10; ++i)
+    clean_tick();
   ASSERT_LE(adaptive.GetCurrentBitrateKbps(), 8000u);
 
   // Second congestion: the ceiling is installed again, from an exhausted counter.
@@ -1032,7 +1033,8 @@ TEST(AdaptiveTest, SecondCongestionCeilingHoldsForItsFullCleanWindow) {
   }
   // ...and it must not be stuck either: after its clean window the bitrate is
   // allowed past it again.
-  for (int i = 0; i < 15; ++i) clean_tick();
+  for (int i = 0; i < 15; ++i)
+    clean_tick();
   EXPECT_GT(adaptive.GetCurrentBitrateKbps(), 8000u)
       << "ceiling never lifted after its clean window";
 }

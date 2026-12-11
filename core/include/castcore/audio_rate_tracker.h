@@ -13,8 +13,7 @@ namespace castcore {
 // it: a 100 ppm-fast card produces its frames in 0.9999 of the nominal interval.
 inline int64_t TimelineStepNsForClockPpm(int64_t nominal_step_ns, double ppm) {
   if (nominal_step_ns <= 0) return nominal_step_ns;
-  const double adjusted =
-      static_cast<double>(nominal_step_ns) / (1.0 + ppm * 1e-6);
+  const double adjusted = static_cast<double>(nominal_step_ns) / (1.0 + ppm * 1e-6);
   return static_cast<int64_t>(std::llround(adjusted));
 }
 
@@ -70,8 +69,7 @@ class AudioRateTracker {
   // containing a delivery stall is discarded: the bytes still arrive later, but
   // their arrival times no longer describe when they were produced, and a fit
   // through the stall would report a rate that is wrong by the stall fraction.
-  bool EstimatePpm(Clock::time_point now, int64_t nominal_units_per_second,
-                   double* out_ppm) {
+  bool EstimatePpm(Clock::time_point now, int64_t nominal_units_per_second, double* out_ppm) {
     if (!out_ppm || nominal_units_per_second <= 0) return false;
     if (samples_.size() < kMinSamples) return false;
     if (!have_seen_ || ToNs(now) - last_seen_ns_ > kStaleNs) return false;
@@ -124,9 +122,9 @@ class AudioRateTracker {
   };
 
   static constexpr int64_t kMinSampleSpacingNs = 50000000;  // 20 Hz window
-  static constexpr int64_t kMinSpanNs = 3000000000;         // 3 s to fit
-  static constexpr int64_t kGapNs = 1000000000;             // 1 s gap resets
-  static constexpr int64_t kStaleNs = 500000000;            // 0.5 s without data
+  static constexpr int64_t kMinSpanNs = 3000000000;  // 3 s to fit
+  static constexpr int64_t kGapNs = 1000000000;  // 1 s gap resets
+  static constexpr int64_t kStaleNs = 500000000;  // 0.5 s without data
   // Three push slots. The fit is cumulative units against arrival time, so a
   // delivery stall of duration D biases the slope by ~1.5*D/span: at 250 ms
   // even a short window reported a rate thousands of ppm off, far past the
@@ -134,8 +132,8 @@ class AudioRateTracker {
   // window. A tighter threshold is the only way to bound D without depending on
   // the span, because the window's own slot spacing (50 ms, or 100 ms where the
   // tail refresh swallows a slot) already fills a fraction of a short window.
-  static constexpr int64_t kMaxSampleGapNs = 150000000;     // 0.15 s stall
-  static constexpr size_t kMaxSamples = 512;                // 25.6 s at 20 Hz
+  static constexpr int64_t kMaxSampleGapNs = 150000000;  // 0.15 s stall
+  static constexpr size_t kMaxSamples = 512;  // 25.6 s at 20 Hz
   static constexpr size_t kMinSamples = 16;
 
   static int64_t ToNs(Clock::time_point tp) {

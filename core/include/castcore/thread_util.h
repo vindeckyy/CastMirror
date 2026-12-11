@@ -24,8 +24,7 @@ inline void SleepUntilDeadline(std::chrono::steady_clock::time_point deadline) {
   timespec ts{};
   ts.tv_sec = static_cast<time_t>(ns / 1000000000LL);
   ts.tv_nsec = static_cast<long>(ns % 1000000000LL);
-  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
-  }
+  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
 #else
   std::this_thread::sleep_until(deadline);
 #endif

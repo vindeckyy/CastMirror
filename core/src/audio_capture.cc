@@ -553,8 +553,9 @@ class PulseAudioCapture : public IAudioCapture {
 
   // Projects the content instant of the oldest buffered 10 ms frame from the
   // PulseAudio record latency. Used to anchor the fixed-step timeline.
-  std::chrono::steady_clock::time_point MeasuredFrameTime(
-      std::chrono::steady_clock::time_point now, size_t pending_frames, int samples_per_frame) {
+  std::chrono::steady_clock::time_point MeasuredFrameTime(std::chrono::steady_clock::time_point now,
+                                                          size_t pending_frames,
+                                                          int samples_per_frame) {
     int64_t latency_us = 0;
     if (stream_) {
       pa_usec_t pa_latency = 0;
@@ -697,7 +698,8 @@ class PulseAudioCapture : public IAudioCapture {
       const auto anchor_bounds = std::chrono::milliseconds(kMaxAnchorAgeMs);
       const auto anchor_from = [&] {
         return std::clamp(MeasuredFrameTime(now, pending.size() / frame_bytes, samples_per_frame),
-                          now - anchor_bounds, now);
+                          now - anchor_bounds,
+                          now);
       };
 
       // Anchor on the first real PCM frame, not on the loop's first tick. A

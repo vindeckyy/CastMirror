@@ -175,8 +175,8 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       // and avoid the BGRA shadow copy. This keeps 0 extra GPU copies (no
       // GpuProcessor BGRx->NV12 + av_hwframe_transfer_data). SW fallback remains
       // via the regular BGRA path below, and cursor plane is handled separately.
-      if (!dmabuf_import_failed_ && frame.is_dmabuf && frame.dmabuf_fd >= 0 &&
-          frame.width > 0 && frame.height > 0 && frame.dmabuf_stride > 0) {
+      if (!dmabuf_import_failed_ && frame.is_dmabuf && frame.dmabuf_fd >= 0 && frame.width > 0 &&
+          frame.height > 0 && frame.dmabuf_stride > 0) {
         bool dmabuf_mapped = false;
         int dmabuf_map_err = AVERROR_UNKNOWN;
         AVFrame* drm_frame = nullptr;
@@ -597,8 +597,7 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     const int fps = std::max(config_.framerate, 1);
     codec_ctx_->rc_buffer_size = static_cast<int>(codec_ctx_->bit_rate * 8 / fps);
     const int recovery_fps = std::max(config_.framerate, 1);
-    codec_ctx_->gop_size =
-        config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
+    codec_ctx_->gop_size = config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
     codec_ctx_->max_b_frames = 0;
     codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codec_ctx_->slices = config_.slices > 0 ? config_.slices : 4;
@@ -666,9 +665,8 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     use_vaapi_ = false;
     use_nvenc_ = true;
     encoder_name_ = "h264_nvenc";
-    LOG_INFO << "Initialized Video Encoder: h264_nvenc (" << config_.width << "x"
-             << config_.height << " @ " << config_.framerate << "fps, " << config_.bitrate_kbps
-             << " kbps, CBR)";
+    LOG_INFO << "Initialized Video Encoder: h264_nvenc (" << config_.width << "x" << config_.height
+             << " @ " << config_.framerate << "fps, " << config_.bitrate_kbps << " kbps, CBR)";
     return true;
   }
 #endif
@@ -775,8 +773,7 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     // meant a decoder that lost a reference could show a frozen picture for
     // almost three minutes before the next recoverable frame.
     const int recovery_fps = std::max(config_.framerate, 1);
-    codec_ctx_->gop_size =
-        config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
+    codec_ctx_->gop_size = config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
     codec_ctx_->max_b_frames = 0;  // 0 B-frames required for Cast display mirroring
     codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codec_ctx_->slices = config_.slices > 0 ? config_.slices : 4;
@@ -895,8 +892,7 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     // See the VAAPI path: two seconds is the recovery ceiling, as either a
     // rolling intra-refresh cycle (x264) or a normal IDR interval.
     const int recovery_fps = std::max(config_.framerate, 1);
-    codec_ctx_->gop_size =
-        config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
+    codec_ctx_->gop_size = config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
     codec_ctx_->max_b_frames = 0;  // 0 B-frames required for Cast display mirroring
     codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codec_ctx_->slices = config_.slices > 0 ? config_.slices : 4;
@@ -1258,8 +1254,8 @@ class EncoderReleaseQueue {
 
   void Drain(int timeout_ms) {
     std::unique_lock<std::mutex> lock(mutex_);
-    idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                      [this] { return pending_.empty() && !busy_; });
+    idle_cv_.wait_for(
+        lock, std::chrono::milliseconds(timeout_ms), [this] { return pending_.empty() && !busy_; });
   }
 
  private:
