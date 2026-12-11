@@ -895,3 +895,144 @@ TEST(AdaptiveTest, InitializeHandlesZeroDimensionsAndZeroBitrateSafely) {
   EXPECT_GT(adaptive.GetCurrentFramerate(), 0);
   EXPECT_GT(adaptive.GetCurrentBitrateKbps(), 0u);
 }
+// A machine that cannot encode the current rung in its frame budget must lose
+// resolution, not frames. Three sustained overrun windows move 1080p60 to
+// 720p60 rather than to the ladder's next rung (1080p30), which would halve the
+// cadence. A single busy window is noise and is covered by the spike test.
+TEST(AdaptiveTest, EncodePressureKeepsFramerateAndDropsResolution) {
+  AdaptiveController adaptive;
+
+  StreamStats initial;
+  initial.current_resolution = {1920, 1080};
+  initial.current_framerate = 60;
+  initial.bitrate_kbps = 8000;
+  initial.target_delay_ms = 200;
+
+  adaptive.Initialize(initial, QualityPreset::kAuto);
+  ASSERT_EQ(adaptive.GetCurrentLadderIndex(), 3);
+  adaptive.SetEvaluationIntervalMsForTest(10);
+  adaptive.ResetEvalTimeForTest();
+
+  adaptive.ReportEncodeUtilization(1.15, 0.0);
+  adaptive.ReportEncodeUtilization(1.16, 0.0);
+  adaptive.ReportEncodeUtilization(1.14, 0.0);
+
+  StreamStats updated;
+  ASSERT_TRUE(adaptive.CheckAdaptation(updated));
+  EXPECT_EQ(updated.current_framerate, 60);
+  EXPECT_EQ(updated.current_resolution.width, 1280);
+  EXPECT_EQ(updated.current_resolution.height, 720);
+  EXPECT_EQ(adaptive.GetCurrentLadderIndex(), 5);
+}
+
+// One busy window is noise (a keyframe, a scheduler hiccup). It must not move
+// the ladder.
+TEST(AdaptiveTest, ASingleEncodeSpikeDoesNotDownshift) {
+  AdaptiveController adaptive;
+
+  StreamStats initial;
+  initial.current_resolution = {1920, 1080};
+  initial.current_framerate = 60;
+  initial.bitrate_kbps = 8000;
+  initial.target_delay_ms = 200;
+
+  adaptive.Initialize(initial, QualityPreset::kAuto);
+  adaptive.SetEvaluationIntervalMsForTest(10);
+  adaptive.ResetEvalTimeForTest();
+
+  adaptive.ReportEncodeUtilization(0.95, 0.0);
+
+  StreamStats updated;
+  EXPECT_FALSE(adaptive.CheckAdaptation(updated));
+  EXPECT_EQ(adaptive.GetCurrentLadderIndex(), 3);
+}
+
+// A clean local pipeline never triggers the local path; without RTCP feedback
+// there is nothing else to adapt on.
+TEST(AdaptiveTest, ComfortableEncodeDoesNotDownshift) {
+  AdaptiveController adaptive;
+
+  StreamStats initial;
+  initial.current_resolution = {1920, 1080};
+  initial.current_framerate = 60;
+  initial.bitrate_kbps = 8000;
+  initial.target_delay_ms = 200;
+
+  adaptive.Initialize(initial, QualityPreset::kAuto);
+  adaptive.SetEvaluationIntervalMsForTest(10);
+  adaptive.ResetEvalTimeForTest();
+
+  adaptive.ReportEncodeUtilization(0.4, 0.0);
+  adaptive.ReportEncodeUtilization(0.5, 0.0);
+
+  StreamStats updated;
+  EXPECT_FALSE(adaptive.CheckAdaptation(updated));
+  EXPECT_EQ(adaptive.GetCurrentLadderIndex(), 3);
+}
+
+// The congestion ceiling must hold for a full kStabilityCapCleanTicks every time
+// it is installed, not just the first time. The clean-tick counter used to be
+// left at 10 after the first ceiling lifted, so the next congestion event's
+// ceiling was dropped on its very first clean tick: the ramp below then reached
+// 10600 kbps on a link that had just lost 8% of its packets.
+TEST(AdaptiveTest, SecondCongestionCeilingHoldsForItsFullCleanWindow) {
+  AdaptiveController adaptive;
+  StreamStats initial;
+  initial.current_resolution = {1280, 720};
+  initial.current_framerate = 60;
+  initial.bitrate_kbps = 20000;
+  initial.target_delay_ms = 200;
+  adaptive.Initialize(initial, QualityPreset::kAuto);
+  adaptive.SetEvaluationIntervalMsForTest(10);
+  ASSERT_EQ(adaptive.GetCurrentLadderIndex(), 5);  // 720p60, the session's ceiling
+
+  RtcpFeedback lossy;
+  lossy.fraction_lost = 0.08;
+  lossy.has_report_block = true;
+  lossy.rtt_ms = 15.0;
+  lossy.has_rtt = true;
+  RtcpFeedback clean;
+  clean.fraction_lost = 0.0;
+  clean.has_report_block = true;
+  clean.rtt_ms = 15.0;
+  clean.has_rtt = true;
+  clean.jitter = 2;
+
+  StreamStats updated;
+  const auto tick = [&](const RtcpFeedback& fb) {
+    adaptive.OnFeedback(fb);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    adaptive.CheckAdaptation(updated);
+  };
+  const auto clean_tick = [&]() {
+    adaptive.OnFeedback(clean);
+    std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    adaptive.CheckAdaptation(updated);
+  };
+
+  // First congestion: two loss events downshift one rung and install the ceiling.
+  tick(lossy);
+  tick(lossy);
+  ASSERT_EQ(adaptive.GetCurrentLadderIndex(), 6);
+  // Ten clean ticks lift it, which is exactly what leaves the counter at its limit.
+  for (int i = 0; i < 10; ++i) clean_tick();
+  ASSERT_LE(adaptive.GetCurrentBitrateKbps(), 8000u);
+
+  // Second congestion: the ceiling is installed again, from an exhausted counter.
+  tick(lossy);
+  tick(lossy);
+  ASSERT_EQ(adaptive.GetCurrentLadderIndex(), 7);
+
+  // The ramp fires on the 8th clean tick and reaches 10600 kbps if the ceiling
+  // has already lifted; it must still be capped at 8000.
+  for (int i = 1; i <= 9; ++i) {
+    clean_tick();
+    EXPECT_LE(adaptive.GetCurrentBitrateKbps(), 8000u)
+        << "clean tick " << i << " lifted the re-installed ceiling early";
+  }
+  // ...and it must not be stuck either: after its clean window the bitrate is
+  // allowed past it again.
+  for (int i = 0; i < 15; ++i) clean_tick();
+  EXPECT_GT(adaptive.GetCurrentBitrateKbps(), 8000u)
+      << "ceiling never lifted after its clean window";
+}

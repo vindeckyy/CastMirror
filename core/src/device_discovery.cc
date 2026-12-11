@@ -207,8 +207,6 @@ bool FetchEurekaInfo(const std::string& ip, std::string* out_name, std::string* 
         getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
         if (err == 0) connected = true;
       }
-      // Restore blocking for send/recv timeout handling
-      if (flags >= 0) fcntl(fd, F_SETFL, flags);
 #endif
     }
 
@@ -225,6 +223,11 @@ bool FetchEurekaInfo(const std::string& ip, std::string* out_name, std::string* 
 #if defined(_WIN32)
     mode = 0;
     ioctlsocket(fd, FIONBIO, &mode);
+#else
+    // Restore blocking for send/recv timeout handling. connect() can complete
+    // synchronously (loopback, same-host receiver), and SO_RCVTIMEO is
+    // ignored on a non-blocking socket, so recv() would fail with EAGAIN.
+    if (flags >= 0) fcntl(fd, F_SETFL, flags);
 #endif
 
     std::string req =
@@ -429,18 +432,34 @@ DeviceDiscovery::~DeviceDiscovery() {
 }
 
 bool DeviceDiscovery::Start() {
-  if (running_.exchange(true)) return true;
+  // A call from the discovery thread itself (a devices callback) must never
+  // wait on lifecycle_mutex_: another thread can hold it while joining this
+  // very thread, and the join would then never complete.
+  if (discovery_thread_id_.load() == std::this_thread::get_id()) {
+    LOG_WARN << "Cannot restart discovery from the discovery thread";
+    return running_.load();
+  }
+
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  if (running_.load()) return true;
 
   // Winsock must be up before the discovery thread calls socket(); on POSIX
   // this is a no-op. Without it every socket() call fails with
   // WSANOTINITIALISED and discovery silently finds nothing.
   if (!EnsureSocketInit()) {
     LOG_ERROR << "Socket subsystem initialization failed; discovery cannot run";
-    running_ = false;
     return false;
   }
 
+  // A Stop() that ran on the discovery thread could not join itself, so the
+  // handle can still be joinable here. Reap it before assigning a new thread:
+  // assigning over a joinable std::thread calls std::terminate.
+  if (discovery_thread_.joinable()) {
+    discovery_thread_.join();
+  }
+
   LOG_INFO << "Starting Cast device discovery...";
+  running_ = true;
   discovery_thread_ = std::thread(&DeviceDiscovery::DiscoveryLoop, this);
   if (ConfigStore::Instance().Get().subnet_scan_enabled && !subnet_scanning_.exchange(true)) {
     std::lock_guard<std::mutex> lock(subnet_mutex_);
@@ -453,10 +472,24 @@ bool DeviceDiscovery::Start() {
 }
 
 void DeviceDiscovery::Stop() {
-  if (!running_.exchange(false)) return;
+  // Called on the discovery thread itself (a devices callback): joining self
+  // would deadlock, and taking lifecycle_mutex_ could block behind another
+  // thread joining this one. Publish the stop and return; the next Stop()
+  // from another thread reaps the thread handles.
+  if (discovery_thread_id_.load() == std::this_thread::get_id()) {
+    running_ = false;
+    return;
+  }
 
-  LOG_INFO << "Stopping Cast device discovery...";
-  if (discovery_thread_.joinable() && std::this_thread::get_id() != discovery_thread_.get_id()) {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  if (running_.exchange(false)) {
+    LOG_INFO << "Stopping Cast device discovery...";
+  }
+
+  // Reap even when running_ was already false: a Stop() that ran on the
+  // discovery thread left the handle joinable. That thread exits at its next
+  // running_ check, so joining it here always completes.
+  if (discovery_thread_.joinable()) {
     discovery_thread_.join();
   }
   std::lock_guard<std::mutex> lock(subnet_mutex_);
@@ -515,6 +548,10 @@ void DeviceDiscovery::SetCallback(DevicesCallback callback) {
 }
 
 void DeviceDiscovery::AddOrUpdateDevice(const CastDevice& device, bool from_mdns) {
+  // How long a row keeps its address while the same id also answers from
+  // another one. Well under the ten-minute mDNS expiry, so a device that really
+  // moved takes over long before the row could be dropped.
+  constexpr auto kAddressChangeGrace = std::chrono::minutes(2);
   CastDevice normalized = device;
   const bool custom_endpoint =
       normalized.model_name == "Custom Chromecast" || normalized.ip_address.rfind("127.", 0) == 0;
@@ -525,18 +562,30 @@ void DeviceDiscovery::AddOrUpdateDevice(const CastDevice& device, bool from_mdns
   }
 
   DevicesCallback cb;
-  std::vector<CastDevice> current;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::vector<CastDevice> before = devices_;
+    // Endpoint identity is the id, or (address, port) when the id is unknown.
+    // Address alone is not identity: two endpoints can share a host (a manual
+    // entry next to a discovered one, or two loopback endpoints), and matching
+    // the address alone merged the second into the first row. The id-adoption
+    // below then kept the old non-IP id and discarded the incoming one, so
+    // FindDeviceById could never resolve it again and a cast to it failed with
+    // "Target device not found". Real Cast devices already have their port
+    // normalized to 8009/8008 above, so mDNS dedupe is unchanged.
     auto it = std::find_if(devices_.begin(), devices_.end(), [&](const CastDevice& d) {
       return (!normalized.id.empty() && d.id == normalized.id) ||
-             (normalized.id.empty() && d.ip_address == normalized.ip_address) ||
-             (d.ip_address == normalized.ip_address);
+             (normalized.id.empty() && d.ip_address == normalized.ip_address &&
+              d.port == normalized.port) ||
+             (d.ip_address == normalized.ip_address && d.port == normalized.port);
     });
 
     std::string stored_id;
+    // A row that is already being tracked keeps its tracking across an id
+    // rename: the erase below returns 0 for an id I was not tracking, so this
+    // only carries tracking from one id of mine to the next.
+    bool was_tracked = false;
     if (it != devices_.end()) {
       // I keep the id I already have unless I have a good reason to change
       // it. The same TV announces under different ids: the mDNS TXT id, its
@@ -553,14 +602,31 @@ void DeviceDiscovery::AddOrUpdateDevice(const CastDevice& device, bool from_mdns
                  from_mdns && IsUuidStyleId(normalized.id) && IsUuidStyleId(it->id)) {
         new_id = normalized.id;
       }
+      // A superseded mDNS id must not stay tracked: the expiry sweep only
+      // looks at each row's current id, so every replaced id would leak. The
+      // tracking moves to the new id below even when this update did not come
+      // from mDNS, or the row would outlive the TV as an untracked entry.
+      if (new_id != it->id) {
+        was_tracked = mdns_ids_.erase(it->id) > 0;
+      }
       it->id = new_id;
       it->name = normalized.name.empty() ? it->name : normalized.name;
       it->model_name = normalized.model_name.empty() ? it->model_name : normalized.model_name;
-      it->ip_address = normalized.ip_address;
+      // A receiver that answers from two addresses (dual-homed, or a reflector
+      // forwarding it) must not make the row flip on every announcement: each
+      // flip changes the address a connection goes to and the UI row with it. I
+      // keep the address I have while the row is still fresh, and I do not
+      // refresh last_seen for a different one, so a real move is adopted once
+      // the stored address has been quiet for kAddressChangeGrace.
+      const auto now = std::chrono::steady_clock::now();
+      const bool address_moved = normalized.ip_address != it->ip_address;
+      if (!address_moved || now - it->last_seen > kAddressChangeGrace) {
+        it->ip_address = normalized.ip_address;
+        it->last_seen = now;
+      }
       it->port = normalized.port;
       it->status = normalized.status;
       it->capabilities = normalized.capabilities;
-      it->last_seen = std::chrono::steady_clock::now();
       stored_id = it->id;
     } else {
       devices_.push_back(normalized);
@@ -569,7 +635,7 @@ void DeviceDiscovery::AddOrUpdateDevice(const CastDevice& device, bool from_mdns
       LOG_INFO << "Discovered Cast Device: " << normalized.name << " (" << normalized.model_name
                << ") at " << normalized.ip_address << ":" << normalized.port;
     }
-    if (from_mdns && !stored_id.empty()) {
+    if ((from_mdns || was_tracked) && !stored_id.empty()) {
       mdns_ids_.insert(stored_id);
     }
 
@@ -581,20 +647,16 @@ void DeviceDiscovery::AddOrUpdateDevice(const CastDevice& device, bool from_mdns
     // identical re-announcement still refreshes last_seen above, but it
     // must not fire the callback or the list rebuilds every few seconds.
     if (!SameVisibleList(before, devices_)) {
-      current = devices_;
       cb = callback_;
     }
   }
 
-  if (cb) {
-    cb(current);
-  }
+  DeliverDevices(cb);
 }
 
 size_t DeviceDiscovery::ExpireStaleDevices(std::chrono::steady_clock::time_point now,
                                            std::chrono::seconds ttl) {
   DevicesCallback cb;
-  std::vector<CastDevice> current;
   size_t removed = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -611,17 +673,26 @@ size_t DeviceDiscovery::ExpireStaleDevices(std::chrono::steady_clock::time_point
       }
     }
     if (removed > 0) {
-      current = devices_;
       cb = callback_;
     }
   }
-  if (cb) cb(current);
+  DeliverDevices(cb);
   return removed;
+}
+
+void DeviceDiscovery::DeliverDevices(const DevicesCallback& callback) {
+  if (!callback) return;
+  // The publish decision (something visible changed) was taken under mutex_ by
+  // one of possibly several threads. Holding deliver_mutex_ across the call
+  // orders those deliveries, and reading the list again under mutex_ here means
+  // a publisher that lost the race can only deliver a list that is at least as
+  // new as the one already delivered.
+  std::lock_guard<std::recursive_mutex> deliver(deliver_mutex_);
+  callback(GetDevices());
 }
 
 void DeviceDiscovery::RemoveDevice(const std::string& device_id) {
   DevicesCallback cb;
-  std::vector<CastDevice> current;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -630,14 +701,38 @@ void DeviceDiscovery::RemoveDevice(const std::string& device_id) {
     if (it != devices_.end()) {
       devices_.erase(it, devices_.end());
       mdns_ids_.erase(device_id);
-      current = devices_;
       cb = callback_;
     }
   }
 
-  if (cb) {
-    cb(current);
+  DeliverDevices(cb);
+}
+
+void DeviceDiscovery::RemoveMdnsDeviceByAnnouncement(const std::string& id,
+                                                     const std::string& ip) {
+  DevicesCallback cb;
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // A goodbye without an id can only retire a row this manager tracks over
+    // mDNS. Matching any row on the address alone could pick a manual entry
+    // that shares the host (two endpoints on one IP), find it untracked, and
+    // return without dropping the device that actually said goodbye - which
+    // then sat in the list until the ten-minute expiry.
+    auto it = std::find_if(devices_.begin(), devices_.end(), [&](const CastDevice& d) {
+      return (!id.empty() && d.id == id) ||
+             (!ip.empty() && d.ip_address == ip && mdns_ids_.count(d.id) > 0);
+    });
+    if (it == devices_.end()) return;
+    // Erase returns 0 for a row that is not mDNS-tracked: a manual or probed
+    // entry that happens to share the address is not mine to drop.
+    if (mdns_ids_.erase(it->id) == 0) return;
+    LOG_INFO << "Device " << it->name << " sent an mDNS goodbye; removing it from the list";
+    devices_.erase(it);
+    cb = callback_;
   }
+
+  DeliverDevices(cb);
 }
 
 std::map<std::string, std::string> DeviceDiscovery::ParseTxtRecord(
@@ -688,15 +783,29 @@ CastDevice DeviceDiscovery::ParseFromMdnsData(const std::string& name, const std
   // Auxiliary SRV records (e.g. streaming ports 10001, airplay 7000) must not override control port.
   device.port = (port == 8009 || port == 8008) ? port : 8009;
   device.id = txt_map.count("id") ? txt_map["id"] : ip;
-  device.name = txt_map.count("fn") ? txt_map["fn"] : (name.empty() ? ("Chromecast-" + ip) : name);
+  if (device.id.empty()) device.id = ip;
+  const std::string txt_name = txt_map.count("fn") ? txt_map["fn"] : std::string();
+  device.name = !txt_name.empty() ? txt_name : (name.empty() ? ("Chromecast-" + ip) : name);
   device.model_name = txt_map.count("md") ? txt_map["md"] : "Chromecast";
 
   if (txt_map.count("ca")) {
-    try {
-      device.capabilities = static_cast<uint32_t>(std::stoul(txt_map["ca"]));
-    } catch (...) {
-      device.capabilities = kCapVideoOut | kCapAudioOut;
+    // Decimal digits only: std::stoul accepts a leading '-' (it wraps to
+    // ULONG_MAX without throwing) and stops at the first non-digit, so "ca=-1"
+    // stored 0xFFFFFFFF capabilities, which reads as every flag including the
+    // multizone one. Accumulated by hand so a 10-digit value cannot overflow.
+    const std::string& ca = txt_map["ca"];
+    uint64_t value = 0;
+    bool decimal = !ca.empty() && ca.size() <= 10;
+    for (char c : ca) {
+      if (c < '0' || c > '9') {
+        decimal = false;
+        break;
+      }
+      value = value * 10 + static_cast<uint64_t>(c - '0');
     }
+    device.capabilities = (decimal && value <= 0xFFFFFFFFull)
+                              ? static_cast<uint32_t>(value)
+                              : static_cast<uint32_t>(kCapVideoOut | kCapAudioOut);
   } else {
     device.capabilities = kCapVideoOut | kCapAudioOut;
   }
@@ -844,6 +953,24 @@ size_t SkipDnsName(const uint8_t* buf, size_t len, size_t offset) {
   return offset;
 }
 
+// First label of a record owner name: the DNS-SD instance name for an SRV
+// owner such as "Living Room TV._googlecast._tcp.local". Follows compression
+// pointers within the packet and stops at the first label boundary.
+bool ReadFirstDnsLabel(const uint8_t* buf, size_t len, size_t offset, std::string* out) {
+  for (int hop = 0; hop < 8 && offset < len; ++hop) {
+    const uint8_t l = buf[offset];
+    if ((l & 0xC0) == 0xC0) {
+      if (offset + 1 >= len) return false;
+      offset = (static_cast<size_t>(l & 0x3F) << 8) | buf[offset + 1];
+      continue;
+    }
+    if (l == 0 || (l & 0xC0) != 0 || offset + 1 + l > len) return false;
+    out->assign(reinterpret_cast<const char*>(&buf[offset + 1]), l);
+    return !out->empty();
+  }
+  return false;
+}
+
 }  // namespace
 
 void DeviceDiscovery::ProcessMdnsResponse(const uint8_t* buffer, size_t length,
@@ -855,6 +982,9 @@ void DeviceDiscovery::ProcessMdnsResponse(const uint8_t* buffer, size_t length,
 
   std::vector<std::string> txt_entries;
   bool saw_txt_rr = false;
+  // Set when a TXT or SRV record carries TTL 0: the instance is being retired,
+  // so the packet is a removal, not an announcement.
+  bool goodbye = false;
   uint16_t parsed_port = 8009;
   std::string parsed_name;
   // The device's own address when the response carries an A record; the packet
@@ -875,16 +1005,26 @@ void DeviceDiscovery::ProcessMdnsResponse(const uint8_t* buffer, size_t length,
   }
 
   for (size_t r = 0; r < total_records && offset < length; ++r) {
+    const size_t name_offset = offset;
     offset = SkipDnsName(buffer, length, offset);
     if (offset + 10 > length) break;
 
     uint16_t rtype = (buffer[offset] << 8) | buffer[offset + 1];
-    // uint16_t rclass = (buffer[offset + 2] << 8) | buffer[offset + 3];
-    // uint32_t ttl = (buffer[offset + 4] << 24) | ...
+    // A TTL of 0 is a DNS-SD goodbye: the responder is retiring the record. It
+    // says the device left, so it must not be merged as an announcement. RCLASS
+    // is not read: the cache-flush bit does not change how a device is merged.
+    const uint32_t ttl = (static_cast<uint32_t>(buffer[offset + 4]) << 24) |
+                         (static_cast<uint32_t>(buffer[offset + 5]) << 16) |
+                         (static_cast<uint32_t>(buffer[offset + 6]) << 8) |
+                         static_cast<uint32_t>(buffer[offset + 7]);
     uint16_t rdlength = (buffer[offset + 8] << 8) | buffer[offset + 9];
     offset += 10;
 
     if (offset + rdlength > length) break;
+
+    if (ttl == 0 && (rtype == 16 || rtype == 33)) {  // TXT or SRV goodbye
+      goodbye = true;
+    }
 
     if (rtype == 16) {  // TXT Record
       saw_txt_rr = true;
@@ -910,6 +1050,14 @@ void DeviceDiscovery::ProcessMdnsResponse(const uint8_t* buffer, size_t length,
       uint16_t srv_port = (buffer[offset + 4] << 8) | buffer[offset + 5];
       if (srv_port == 8009 || srv_port == 8008) {
         parsed_port = srv_port;
+      }
+      // The owner's first label is the DNS-SD instance name. A label that
+      // starts with '_' is the service type, not a device name.
+      if (parsed_name.empty()) {
+        std::string instance;
+        if (ReadFirstDnsLabel(buffer, length, name_offset, &instance) && instance[0] != '_') {
+          parsed_name = instance;
+        }
       }
     }
     offset += rdlength;
@@ -948,8 +1096,17 @@ void DeviceDiscovery::ProcessMdnsResponse(const uint8_t* buffer, size_t length,
     // must not show up as a phantom TV.
     const auto keys = ParseTxtRecord(txt_entries);
     if (!keys.count("id") && !keys.count("fn")) return;
-    CastDevice dev = ParseFromMdnsData(
-        parsed_name, parsed_ip.empty() ? sender_ip : parsed_ip, parsed_port, txt_entries);
+    const std::string announced_ip = parsed_ip.empty() ? sender_ip : parsed_ip;
+    if (goodbye) {
+      // The device just told me it is retiring its records. Merging the packet
+      // would re-insert it and reset last_seen, leaving a TV that is off in the
+      // list for another ten minutes, so I drop the row it was tracked under.
+      const auto id_it = keys.find("id");
+      RemoveMdnsDeviceByAnnouncement(id_it == keys.end() ? std::string() : id_it->second,
+                                     announced_ip);
+      return;
+    }
+    CastDevice dev = ParseFromMdnsData(parsed_name, announced_ip, parsed_port, txt_entries);
     // I pass from_mdns so the TXT id wins over a cloud id from the probe.
     // AddOrUpdateDevice records the stored id for expiry tracking.
     AddOrUpdateDevice(dev, /*from_mdns=*/true);
@@ -957,6 +1114,7 @@ void DeviceDiscovery::ProcessMdnsResponse(const uint8_t* buffer, size_t length,
 }
 
 void DeviceDiscovery::DiscoveryLoop() {
+  discovery_thread_id_ = std::this_thread::get_id();
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) {
     LOG_ERROR << "Failed to create mDNS discovery socket: " << SocketErrorString();
@@ -1027,12 +1185,18 @@ void DeviceDiscovery::DiscoveryLoop() {
   auto last_mdns_query = std::chrono::steady_clock::now() - std::chrono::seconds(10);
   auto last_expiry = std::chrono::steady_clock::now();
 
-  // I stop the periodic re-query after 10 unchanged query rounds with at
+  // I slow the periodic re-query down after 10 unchanged query rounds with at
   // least one device found, about 30 seconds of stability at 3 seconds a
-  // round. The socket stays open below, so a TV that powers on later still
-  // shows up from its own unsolicited announcement, and TriggerScan wakes
-  // the loop up again. I do not settle on an empty list: with nothing found
-  // I keep asking, so a TV that missed the first rounds still gets found.
+  // round. I never stop asking: last_seen only moves when a packet arrives, so
+  // a query that stopped for good would let the expiry sweep below drop every
+  // mDNS device after ten minutes and nothing would ever ask again. One query
+  // a minute costs nothing next to that. The socket stays open the whole time,
+  // so a TV that powers on later still shows up from its own unsolicited
+  // announcement, and TriggerScan asks again immediately. I do not slow down on
+  // an empty list: with nothing found I keep asking, so a TV that missed the
+  // first rounds still gets found.
+  constexpr auto kQueryPeriod = std::chrono::seconds(3);
+  constexpr auto kSettledQueryPeriod = std::chrono::minutes(1);
   int stable_rounds = 0;
   bool settled = false;
   std::vector<CastDevice> last_round_devices;
@@ -1041,18 +1205,16 @@ void DeviceDiscovery::DiscoveryLoop() {
   while (running_.load()) {
     auto now = std::chrono::steady_clock::now();
 
-    // Send mDNS query every 3 seconds or immediately on TriggerScan. Once
-    // settled I only send on TriggerScan, which also clears the settle.
+    // Send mDNS query every 3 seconds, every minute once settled, or
+    // immediately on TriggerScan, which also clears the settle.
     const bool forced = force_mdns_query_.exchange(false);
     if (forced) {
       settled = false;
       stable_rounds = 0;
       have_round_snapshot = false;
     }
-    if (fd >= 0 &&
-        (forced ||
-         (!settled &&
-          std::chrono::duration_cast<std::chrono::seconds>(now - last_mdns_query).count() >= 3))) {
+    if (fd >= 0 && (forced || now - last_mdns_query >=
+                                      (settled ? kSettledQueryPeriod : kQueryPeriod))) {
       SendMdnsQuery(fd);
       last_mdns_query = now;
 
@@ -1067,15 +1229,23 @@ void DeviceDiscovery::DiscoveryLoop() {
       if (!settled && ShouldSettleDiscovery(stable_rounds, current_devices.size())) {
         settled = true;
         LOG_INFO << "Discovery settled: no list changes for " << stable_rounds
-                 << " query rounds, stopping periodic mDNS re-query; still listening for "
-                    "announcements";
+                 << " query rounds, slowing the periodic mDNS re-query to once a minute; "
+                    "still listening for announcements";
       }
     }
 
-    // Devices answer every 3 s query while they are on. Ten minutes of silence
-    // means switched off or gone, not a dropped packet.
+    // Devices answer every query while they are on, so ten minutes of silence
+    // means switched off or gone, not a dropped packet. A removal also means
+    // something I was tracking went quiet: ask again straight away instead of
+    // waiting out the settled minute, so a TV that is still on comes back
+    // within one round rather than staying off the list.
     if (now - last_expiry >= std::chrono::seconds(30)) {
-      ExpireStaleDevices(now, std::chrono::minutes(10));
+      if (ExpireStaleDevices(now, std::chrono::minutes(10)) > 0) {
+        settled = false;
+        stable_rounds = 0;
+        have_round_snapshot = false;
+        last_mdns_query = now - kQueryPeriod;
+      }
       last_expiry = now;
     }
 
@@ -1113,6 +1283,7 @@ void DeviceDiscovery::DiscoveryLoop() {
   if (fd >= 0) {
     CloseSocket(fd);
   }
+  discovery_thread_id_ = std::thread::id();
 }
 
 void DeviceDiscovery::ProbeLocalSubnets() {

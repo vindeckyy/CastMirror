@@ -6,11 +6,9 @@
 #include "castcore/config.h"
 #include "castcore/capability_model.h"
 #include "castcore/device_selection.h"
-#include "castcore/logger.h"
 #include <arpa/inet.h>
 #include <algorithm>
 #include <sstream>
-#include <iomanip>
 #include <unordered_set>
 
 namespace castcore::gui {

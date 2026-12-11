@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <array>
 #include <thread>
 #include <condition_variable>
 #include <optional>
@@ -82,6 +83,11 @@ class CastSession {
   void FailSession(const std::string& reason);
   void InjectSilenceAudioFrame();
   void MaybeLogSessionStats();
+  // Feeds the local encode pipeline's p90 frame time and capture-drop ratio to
+  // the adaptive controller, so a machine that cannot encode a rung steps down
+  // before the picture stutters.
+  void EvaluateEncodePressure();
+  void RecordVideoPipelineTime(std::chrono::steady_clock::time_point started);
   // Accumulates the difference between the most recent audio and video
   // *capture* timestamps so A/V sync can be observed in the session log.
   void SampleAvCaptureOffset();
@@ -94,7 +100,6 @@ class CastSession {
   StateMachine& state_machine_;
 
   CastDevice target_device_;
-  int display_id_ = 0;
   CaptureSource source_{CaptureSourceKind::kMonitor, 0, ""};
   SessionOptions options_;
   QualityPreset preset_ = QualityPreset::kAuto;
@@ -132,7 +137,6 @@ class CastSession {
 
   std::string app_session_id_;
   std::string app_transport_id_;
-  int launch_request_id_ = 0;
   int offer_seq_num_ = 1001;
 
   std::atomic<bool> is_streaming_{false};
@@ -165,10 +169,26 @@ class CastSession {
   std::atomic<uint64_t> video_frames_dropped_capture_{0};
   std::thread video_encode_thread_;
   std::mutex video_encoder_mutex_;
+  // p90 of the time ProcessVideoFrame takes, over the last four seconds. The
+  // adaptation thread reads it to spot a machine that is missing the frame
+  // cadence locally, independent of the network.
+  std::mutex encode_times_mutex_;
+  std::array<int32_t, 240> encode_times_us_{};
+  size_t encode_times_count_ = 0;
+  size_t encode_times_pos_ = 0;
+  uint64_t encoded_frames_at_pressure_eval_ = 0;
+  uint64_t dropped_frames_at_pressure_eval_ = 0;
+  std::atomic<uint64_t> encoded_frames_total_{0};
+  std::chrono::steady_clock::time_point last_pressure_eval_{};
   // Guards pipeline construction/teardown (StartStreamingMedia/StopMediaPipeline).
   std::recursive_mutex pipeline_mutex_;
 
   std::thread adapt_thread_;
+  // Mirrors adapt_thread_'s existence for threads that do not own it:
+  // FailSession() asks from the channel and encode threads whether an
+  // adaptation loop will run the teardown, and a std::thread cannot be
+  // inspected while the start thread is assigning it.
+  std::atomic<bool> adapt_loop_running_{false};
   ErrorCallback error_callback_;
 
   std::atomic<int64_t> last_video_send_ms_{0};

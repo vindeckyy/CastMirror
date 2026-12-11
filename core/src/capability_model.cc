@@ -25,13 +25,15 @@ DeviceCapabilities CapabilityModel::Evaluate(const CastDevice& device) {
       {3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}, {960, 540}, {640, 360}};
 
   if (model.find("nest hub") != std::string::npos ||
-      model.find("google home hub") != std::string::npos) {
+      model.find("google home hub") != std::string::npos ||
+      model.find("guik2") != std::string::npos) {
     caps.device_family = "Nest Hub";
     caps.max_resolution = {1280, 720};
     caps.max_fps = 60;
     caps.max_bitrate_kbps = 5000;
     caps.h264_level = "3.1";
-  } else if (model.find("ultra") != std::string::npos) {
+  } else if (model.find("ultra") != std::string::npos ||
+             model.find("nc2-6a5-d") != std::string::npos) {
     caps.device_family = "Chromecast Ultra";
     caps.max_resolution = {3840, 2160};
     caps.max_fps = 60;
@@ -49,7 +51,10 @@ DeviceCapabilities CapabilityModel::Evaluate(const CastDevice& device) {
   } else if (model.find("google tv") != std::string::npos ||
              model.find("streamer") != std::string::npos ||
              model.find("android tv") != std::string::npos ||
-             model.find("bravia") != std::string::npos) {
+             model.find("bravia") != std::string::npos ||
+             model.find("gzrnl") != std::string::npos ||
+             model.find("g3myx") != std::string::npos ||
+             model.find("xr-55a80j") != std::string::npos) {
     caps.device_family = "Chromecast with Google TV";
     caps.max_resolution = {3840, 2160};
     caps.max_fps = 60;
@@ -57,8 +62,9 @@ DeviceCapabilities CapabilityModel::Evaluate(const CastDevice& device) {
     caps.h264_level = "5.1";
     caps.supports_vp9 = true;
     caps.supports_hevc = true;
-  } else if (model.find("chromecast") != std::string::npos) {
-    // Check if Gen 3 or Gen 1/2
+  } else if (model.find("chromecast") != std::string::npos ||
+             model.find("ga00439") != std::string::npos) {
+    // Remaining Chromecast models: Gen 3 and unclassified Chromecast md codes.
     caps.device_family = "Chromecast Gen 3";
     caps.max_resolution = {1920, 1080};
     caps.max_fps = 60;
@@ -82,8 +88,13 @@ StreamStats CapabilityModel::GetRecommendedSettings(const CastDevice& device, Qu
   DeviceCapabilities caps = Evaluate(device);
   StreamStats stats;
   stats.active_codec = "h264";
-  stats.target_delay_ms = caps.default_target_delay_ms;
 
+  // A backend that has not learned the source geometry yet reports 0x0 - the
+  // Wayland portal does exactly that until its first frame - and min(0, cap)
+  // would hand the encoder a zero width and every scaler a zero height to
+  // divide by. An unknown size means "use what the device can show".
+  if (display_width <= 0) display_width = caps.max_resolution.width;
+  if (display_height <= 0) display_height = caps.max_resolution.height;
   // Bound display resolution to device capability
   int target_w = std::min(display_width, caps.max_resolution.width);
   int target_h = std::min(display_height, caps.max_resolution.height);

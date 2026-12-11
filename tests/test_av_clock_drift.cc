@@ -1,10 +1,13 @@
 #include <gtest/gtest.h>
 
+#include "castcore/audio_rate_tracker.h"
 #include "castcore/frame_pacer.h"
 #include "castcore/media_timeline.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <deque>
 #include <vector>
 
 namespace {
@@ -145,4 +148,73 @@ TEST(AvClockDriftTest, LongRunSkewStaysBoundedWithJitterAndSuspend) {
     EXPECT_NEAR(video_dt * 90 / 1000, 54000000, 1000)
         << "video RTP rate wrong in interval " << i + 1;
   }
+}
+
+// Two hours of 10 ms frames produced by a sound card 100 ppm fast, run through
+// the production rate tracker and the exact step conversion the PulseAudio
+// capture uses. Without the servo the nominal step accumulates a 720 ms lag;
+// with it the queued-frame depth stays flat and every emitted timestamp stays
+// within a couple of milliseconds of the frame's real content instant.
+TEST(AudioClockServoTest, FastCardStaysLockedForTwoHours) {
+  constexpr double kPpm = 100.0;
+  constexpr int64_t kNominalStepNs = 10000000;
+  constexpr int64_t kFrames = 720000;  // 2 hours of nominal 10 ms frames
+  const double frame_us = 10000.0 / (1.0 + kPpm * 1e-6);
+  const auto base = Clock::time_point{} + ms(1000);
+
+  MediaTimeline timeline;
+  castcore::AudioRateTracker tracker;
+  std::deque<int64_t> pending_us;
+  int64_t emitted = 0;
+  int64_t dropped = 0;
+  int64_t max_abs_error_us = 0;
+
+  for (int64_t k = 0; k < kFrames; ++k) {
+    const int64_t content_us = std::llround(static_cast<double>(k) * frame_us);
+    pending_us.push_back(content_us);
+
+    // The capture loop sees one 480-frame buffer every 10 ms; the rate fit is
+    // sampled at 20 Hz, exactly as AddSample subsamples it.
+    if (k % 5 == 0) {
+      tracker.AddSample(base + us(content_us), (k + 1) * 1920);
+    }
+    if (k % 100 == 0) {
+      double ppm = 0.0;
+      if (tracker.EstimatePpm(base + us(content_us), 192000, &ppm)) {
+        ppm = std::clamp(ppm, -2000.0, 2000.0);
+        timeline.SetStepNanoseconds(castcore::TimelineStepNsForClockPpm(kNominalStepNs, ppm));
+      }
+    }
+    if (k == 0) {
+      timeline.Reset(base, us(10000));
+    }
+
+    const auto now = base + us(content_us);
+    const int64_t emit = timeline.FramesToEmit(now, 5);
+    for (int64_t i = 0; i < emit; ++i) {
+      const auto stamp = timeline.Next();
+      if (!pending_us.empty()) {
+        const int64_t error_us =
+            std::chrono::duration_cast<us>(stamp - base).count() - pending_us.front();
+        // Skip the first few frames while the first window is still filling.
+        if (k > 500) {
+          max_abs_error_us = std::max<int64_t>(max_abs_error_us, std::llabs(error_us));
+        }
+        pending_us.pop_front();
+        ++emitted;
+      }
+    }
+
+    if (pending_us.size() > 12) {
+      const size_t excess = pending_us.size() - 12;
+      pending_us.erase(pending_us.begin(),
+                       pending_us.begin() + static_cast<std::ptrdiff_t>(excess));
+      dropped += static_cast<int64_t>(excess);
+    }
+  }
+
+  EXPECT_GT(emitted, kFrames - 10);
+  EXPECT_EQ(dropped, 0) << "the corrected timeline must not let a backlog build";
+  EXPECT_LT(max_abs_error_us, 5000)
+      << "audio content instants drifted " << max_abs_error_us << " us from the timeline";
 }

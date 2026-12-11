@@ -29,12 +29,6 @@ void InitOnce() {
 
 }  // namespace
 
-uint64_t QpcNowTicks() {
-  LARGE_INTEGER now{};
-  QueryPerformanceCounter(&now);
-  return static_cast<uint64_t>(now.QuadPart);
-}
-
 std::chrono::steady_clock::time_point QpcTicksToSteadyClock(uint64_t qpc_ticks) {
   std::call_once(g_init_once, InitOnce);
 
@@ -47,6 +41,12 @@ std::chrono::steady_clock::time_point QpcTicksToSteadyClock(uint64_t qpc_ticks) 
   return std::chrono::steady_clock::time_point(
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::nanoseconds(total_ns)));
+}
+
+std::chrono::steady_clock::time_point SystemRelativeTimeToSteadyClock(int64_t ticks_100ns) {
+  return std::chrono::steady_clock::time_point(
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<int64_t, std::ratio<1, 10000000>>(ticks_100ns)));
 }
 
 }  // namespace castcore

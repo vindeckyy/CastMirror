@@ -28,7 +28,6 @@ void AdaptiveController::BuildLadder() {
 
 void AdaptiveController::Initialize(const StreamStats& initial_target, QualityPreset preset) {
   std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
-  preset_ = preset;
   current_target_delay_ms_ =
       initial_target.target_delay_ms > 0
           ? std::clamp(initial_target.target_delay_ms, kMinPlayoutDelayMs, kMaxPlayoutDelayMs)
@@ -48,6 +47,12 @@ void AdaptiveController::Initialize(const StreamStats& initial_target, QualityPr
   last_eval_time_ = std::chrono::steady_clock::now();
   last_downshift_time_ = last_eval_time_ - std::chrono::seconds(10);
   last_floor_warning_time_ = {};
+  encode_pressure_windows_ = 0;
+  encode_pressure_pending_ = false;
+  last_encode_utilization_ = 0.0;
+  last_encode_pressure_time_ = {};
+  last_encode_downshift_time_ = {};
+  last_encode_disabled_warn_ = {};
   ewma_rtt_ms_ = 0.0;
   ewma_jitter_ms_ = 0.0;
   ewma_initialized_ = false;
@@ -183,6 +188,26 @@ void AdaptiveController::OnFeedback(const RtcpFeedback& feedback) {
   recent_feedback_.store(true);
 }
 
+void AdaptiveController::ReportEncodeUtilization(double p90_fraction_of_budget,
+                                                 double dropped_fraction) {
+  std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+  last_encode_utilization_ = std::max(0.0, p90_fraction_of_budget);
+  // 85% of the frame budget is normal scheduler noise, not a reason to
+  // reconfigure a live stream. Every encoder restart is a visible glitch on the
+  // receiver and a fresh chance for it to desync, so only act on a sustained
+  // real overrun or actual frame loss.
+  const bool squeezed = p90_fraction_of_budget >= 1.10 || dropped_fraction >= 0.05;
+  if (!squeezed) {
+    encode_pressure_windows_ = 0;
+    return;
+  }
+  last_encode_pressure_time_ = std::chrono::steady_clock::now();
+  if (++encode_pressure_windows_ >= 3) {
+    encode_pressure_pending_ = true;
+    encode_pressure_windows_ = 0;
+  }
+}
+
 void AdaptiveController::ResetFeedbackWindow() {
   std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
   recent_loss_fraction_.store(0.0);
@@ -202,6 +227,13 @@ void AdaptiveController::ResetFeedbackWindow() {
   consecutive_loss_events_ = 0;
   consecutive_clean_seconds_ = 0;
   consecutive_clean_delay_intervals_ = 0;
+  // A squeeze pending at reconnect would otherwise be applied on the first
+  // post-reconnect tick using pre-reconnect measurements, and the resulting
+  // encode downshift also pins the session's resolution ceiling.
+  encode_pressure_windows_ = 0;
+  encode_pressure_pending_ = false;
+  last_encode_pressure_time_ = {};
+  last_encode_disabled_warn_ = {};
   last_eval_time_ = std::chrono::steady_clock::now();
 }
 
@@ -219,7 +251,9 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
   // The user's "adaptive disabled" intent is "don't change my quality", but
   // nobody wants the session to crash from congestion.
   const bool received_feedback = recent_feedback_.exchange(false);
-  if (!received_feedback) {
+  const bool encode_squeeze = encode_pressure_pending_;
+  encode_pressure_pending_ = false;
+  if (!received_feedback && !encode_squeeze) {
     return false;
   }
   const double recent_loss = recent_loss_fraction_.exchange(0.0);
@@ -239,6 +273,14 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
   // — NACKs alone with 0% loss means retransmissions are working and the
   // network is recovering, so don't panic.
   if (!enabled_) {
+    if (encode_squeeze &&
+        (last_encode_disabled_warn_.time_since_epoch().count() == 0 ||
+         now - last_encode_disabled_warn_ >= std::chrono::seconds(30))) {
+      last_encode_disabled_warn_ = now;
+      LOG_WARN << "Encoder pipeline is at " << std::lround(last_encode_utilization_ * 100.0)
+               << "% of the frame budget but adaptive quality is off; the picture can stutter. "
+                  "Enable Adaptive in Settings to let it step down.";
+    }
     // Cooldown: don't cascade more than 1 rung per 3 seconds
     const auto since_last =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - last_downshift_time_).count();
@@ -276,6 +318,73 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
       current_bitrate_kbps_ = cap;
     }
   };
+
+  // Local pipeline pressure is not network congestion: downshift along the
+  // ladder to the next lower resolution at the same frame rate, so the machine
+  // keeps emitting every frame instead of stuttering on an encode that cannot
+  // finish inside the budget. Only the network path ramps bitrate, so this tick
+  // returns without running the clean-link logic (the missing RTCP samples
+  // would otherwise read as a healthy link and ramp quality straight back up).
+  if (encode_squeeze) {
+    const auto since_encode_downshift =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_encode_downshift_time_)
+            .count();
+    if (!allow_resolution_change_) {
+      if (last_encode_disabled_warn_.time_since_epoch().count() == 0 ||
+          now - last_encode_disabled_warn_ >= std::chrono::seconds(30)) {
+        last_encode_disabled_warn_ = now;
+        LOG_WARN << "Encoder pipeline is at " << std::lround(last_encode_utilization_ * 100.0)
+                 << "% of the frame budget but resolution changes are disabled; the picture "
+                    "can stutter.";
+      }
+    } else if (current_rung_idx_ < static_cast<int>(ladder_.size()) - 1 &&
+               since_encode_downshift >= 2000) {
+      int next = -1;
+      for (int i = current_rung_idx_ + 1; i < static_cast<int>(ladder_.size()); ++i) {
+        if (ladder_[i].framerate == current_framerate_) {
+          next = i;
+          break;
+        }
+      }
+      if (next < 0) {
+        for (int i = current_rung_idx_ + 1; i < static_cast<int>(ladder_.size()); ++i) {
+          if (ladder_[i].framerate <= current_framerate_) {
+            next = i;
+            break;
+          }
+        }
+      }
+      if (next < 0) next = static_cast<int>(ladder_.size()) - 1;
+      const int budget_fps = current_framerate_;
+      current_rung_idx_ = next;
+      current_bitrate_kbps_ = ladder_[next].bitrate_kbps;
+      apply_caps();
+      current_resolution_ = {
+          std::min(ladder_[next].resolution.width, max_encode_width_) & ~1,
+          std::min(ladder_[next].resolution.height, max_encode_height_) & ~1};
+      current_framerate_ = std::min(ladder_[next].framerate, initial_framerate_);
+      // This machine has now proven it cannot encode a larger frame at the
+      // session's cadence. Keep that as a session ceiling: without it the
+      // slow upshift path kept probing the same too-large rung every two
+      // minutes, and each probe is an encoder restart, an IDR, and a chance
+      // for the receiver to lose its reference picture.
+      max_encode_width_ = current_resolution_.width;
+      max_encode_height_ = current_resolution_.height;
+      last_downshift_time_ = now;
+      last_encode_downshift_time_ = now;
+      consecutive_clean_seconds_ = 0;
+      out_updated_settings.current_resolution = current_resolution_;
+      out_updated_settings.current_framerate = current_framerate_;
+      out_updated_settings.bitrate_kbps = current_bitrate_kbps_;
+      out_updated_settings.target_delay_ms = current_target_delay_ms_;
+      LOG_WARN << "Encode pipeline at " << std::lround(last_encode_utilization_ * 100.0)
+               << "% of the " << budget_fps << " fps budget; stepping down to "
+               << current_resolution_.width << "x" << current_resolution_.height << " @ "
+               << current_framerate_ << " fps to hold the cadence";
+      return true;
+    }
+    return false;
+  }
 
   // Phase 2: jitter-aware thresholds (if jitter >30ms, be less sensitive to NACK bursts due to reordering)
   // NACKs alone with 0% loss are normal — retransmissions are working.
@@ -365,6 +474,10 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
       if (max_encode_width_ <= 1920 && max_encode_height_ <= 1080 &&
           (stability_cap_kbps_ == 0 || stability_cap_kbps_ > 8000)) {
         stability_cap_kbps_ = 8000;
+        // The counter measures clean ticks since this ceiling was installed. Left
+        // at the previous ceiling's value it is already past kStabilityCapCleanTicks,
+        // so the new ceiling would lift on the very first clean tick.
+        stability_cap_clean_ticks_ = 0;
       }
 
       if (current_rung_idx_ < static_cast<int>(ladder_.size()) - 1) {
@@ -401,6 +514,7 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
     if (stability_cap_kbps_ > 0) {
       if (++stability_cap_clean_ticks_ >= kStabilityCapCleanTicks) {
         stability_cap_kbps_ = 0;
+        stability_cap_clean_ticks_ = 0;
       }
     } else {
       stability_cap_clean_ticks_ = 0;
@@ -429,14 +543,26 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
         std::chrono::duration_cast<std::chrono::seconds>(now - last_downshift_time_).count();
     const bool bitrate_recovered =
         (custom_target_kbps_ == 0) || (current_bitrate_kbps_ >= custom_target_kbps_);
+    // A rung lowered because the machine could not encode it must not be
+    // climbed back into a few seconds later: require both a long hold since the
+    // local downshift and no encode pressure for 30 s.
+    const bool encode_downshift_settled =
+        last_encode_downshift_time_.time_since_epoch().count() == 0 ||
+        now - last_encode_downshift_time_ >= std::chrono::seconds(120);
+    const bool encode_pressure_settled =
+        last_encode_pressure_time_.time_since_epoch().count() == 0 ||
+        now - last_encode_pressure_time_ >= std::chrono::seconds(30);
     if (bitrate_recovered && consecutive_clean_seconds_ >= 10 && time_since_downshift >= 15 &&
-        current_rung_idx_ > 0) {
+        encode_downshift_settled && encode_pressure_settled && current_rung_idx_ > 0) {
       // Skip intermediate rungs whose fps/size exceeds the session's initial
       // ceiling (e.g. a 30fps session recovering past a 60fps rung back to 4K30).
       int next = current_rung_idx_ - 1;
       while (next >= 0 && (ladder_[next].resolution.width > max_encode_width_ ||
                            ladder_[next].resolution.height > max_encode_height_ ||
-                           ladder_[next].framerate > initial_framerate_)) {
+                           ladder_[next].framerate > initial_framerate_ ||
+                           // Never trade cadence for pixels when climbing:
+                           // 720p60 -> 1080p30 is a downgrade in smoothness.
+                           ladder_[next].framerate < current_framerate_)) {
         --next;
       }
       if (next >= 0) {

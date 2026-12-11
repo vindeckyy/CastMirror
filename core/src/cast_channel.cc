@@ -87,6 +87,17 @@ int64_t NowMs() {
       .count();
 }
 
+// A write the peer never drains costs one SO_SNDTIMEO (6s on this socket).
+// Allow two of those before declaring the control channel dead: a single
+// expired timeout is as likely to be a WiFi glitch as a wedged receiver.
+constexpr int kWriteRetryBudgetMs = 12000;
+
+// A frame protoc cannot decode is tolerated this many times in a row before
+// the channel is treated as unusable. One bad frame must not kill a healthy
+// session, but a stream of them means the peer is speaking something this
+// build cannot parse.
+constexpr int kMaxConsecutiveUndecodableFrames = 3;
+
 }  // namespace
 
 CastChannel::CastChannel() = default;
@@ -129,7 +140,6 @@ bool CastChannel::Connect(const std::string& ip_address, uint16_t port, int time
   std::unique_lock<std::mutex> lifecycle(connect_mutex_);
 
   ip_address_ = ip_address;
-  port_ = port;
   should_stop_ = false;
 
   LOG_INFO << "Connecting TLS Cast Channel to " << ip_address << ":" << port << "...";
@@ -162,7 +172,7 @@ bool CastChannel::Connect(const std::string& ip_address, uint16_t port, int time
   server_addr.sin_port = htons(port);
   if (inet_pton(AF_INET, ip_address.c_str(), &server_addr.sin_addr) <= 0) {
     LOG_ERROR << "Invalid IP address: " << ip_address;
-    CloseSocket(socket_fd_.exchange(-1));
+    ReleaseConnection();
     return false;
   }
 
@@ -247,7 +257,7 @@ bool CastChannel::Connect(const std::string& ip_address, uint16_t port, int time
   if (!connected) {
     LOG_ERROR << "TCP connection to " << ip_address << ":" << port << " failed or timed out after "
               << connect_ms << "ms";
-    CloseSocket(socket_fd_.exchange(-1));
+    ReleaseConnection();
     return false;
   }
 
@@ -259,7 +269,7 @@ bool CastChannel::Connect(const std::string& ip_address, uint16_t port, int time
   ssl_ctx_ = SSL_CTX_new(TLS_client_method());
   if (!ssl_ctx_) {
     LOG_ERROR << "Failed to create SSL_CTX";
-    CloseSocket(socket_fd_.exchange(-1));
+    ReleaseConnection();
     return false;
   }
 
@@ -287,9 +297,7 @@ bool CastChannel::Connect(const std::string& ip_address, uint16_t port, int time
   ssl_ = SSL_new(ssl_ctx_);
   if (!ssl_) {
     LOG_ERROR << "Failed to create SSL structure";
-    SSL_CTX_free(ssl_ctx_);
-    ssl_ctx_ = nullptr;
-    CloseSocket(socket_fd_.exchange(-1));
+    ReleaseConnection();
     return false;
   }
 
@@ -304,6 +312,12 @@ bool CastChannel::Connect(const std::string& ip_address, uint16_t port, int time
     return false;
   }
 
+  // Retire any loop that ReleaseConnection() had to leave detached before this
+  // connection publishes its state: the threads started below capture the new
+  // generation and are then the only ones allowed to touch this SSL*. Bumping
+  // it before is_connected_ matters, so an old loop cannot see a live channel
+  // and carry on with the freed SSL* it was still holding.
+  generation_.fetch_add(1);
   is_connected_ = true;
   last_pong_ms_.store(NowMs());
   disconnect_notified_.store(false);
@@ -338,6 +352,14 @@ void CastChannel::SetAppTransportId(const std::string& transport_id) {
 }
 
 void CastChannel::AbortSocket() {
+  // Read and shut the fd down under send_mutex_, the lock that guards every
+  // CloseSocket() on it (ReleaseConnection(), and Connect()'s failure paths
+  // via ReleaseConnection()). Disconnect() calls this while a Connect() on
+  // another thread may be tearing the socket down, and a shutdown() on a
+  // descriptor number the OS has already recycled would hit an unrelated
+  // socket. send_mutex_ is never taken while connect_mutex_ is held, so this
+  // cannot invert the connect_mutex_ -> send_mutex_ order.
+  std::lock_guard<std::mutex> lock(send_mutex_);
   const int fd = socket_fd_.load();
   if (fd < 0) return;
 #if defined(_WIN32)
@@ -373,14 +395,24 @@ void CastChannel::Disconnect() {
   }
 }
 
-// Joins the channel threads and frees the TLS and socket state. The caller holds
+// Joins the channel threads and frees the TLS and socket state. A thread that
+// reaches teardown from its own callback cannot join itself, so it detaches
+// instead of leaving a joinable std::thread behind. The caller holds
 // connect_mutex_.
 void CastChannel::ReleaseConnection() {
-  if (receive_thread_.joinable() && std::this_thread::get_id() != receive_thread_.get_id()) {
-    receive_thread_.join();
+  if (receive_thread_.joinable()) {
+    if (std::this_thread::get_id() == receive_thread_.get_id()) {
+      receive_thread_.detach();
+    } else {
+      receive_thread_.join();
+    }
   }
-  if (heartbeat_thread_.joinable() && std::this_thread::get_id() != heartbeat_thread_.get_id()) {
-    heartbeat_thread_.join();
+  if (heartbeat_thread_.joinable()) {
+    if (std::this_thread::get_id() == heartbeat_thread_.get_id()) {
+      heartbeat_thread_.detach();
+    } else {
+      heartbeat_thread_.join();
+    }
   }
 
   {
@@ -403,29 +435,63 @@ void CastChannel::ReleaseConnection() {
 
 bool CastChannel::SendRawPacket(const uint8_t* data, size_t length) {
   if (!data || length == 0) return false;
-  std::lock_guard<std::mutex> lock(send_mutex_);
-  if (!ssl_ || !is_connected_.load()) return false;
+  bool failed = false;
+  bool report_dead = false;
+  {
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    if (!ssl_ || !is_connected_.load()) return false;
 
-  size_t total_written = 0;
-  while (total_written < length) {
-    int ret = SSL_write(ssl_, data + total_written, static_cast<int>(length - total_written));
-    if (ret <= 0) {
-      int err = SSL_get_error(ssl_, ret);
-      const int sock_err = SocketLastError();
-#if defined(_WIN32)
-      const bool interrupted = (err == SSL_ERROR_SYSCALL && sock_err == WSAEINTR);
-#else
-      const bool interrupted = (err == SSL_ERROR_SYSCALL && sock_err == EINTR);
-#endif
-      if (interrupted && !should_stop_.load() && is_connected_.load()) {
-        continue;
+    // A retryable write has to repeat the identical buf/num pair: OpenSSL
+    // keeps the partially written TLS record inside the SSL and rejects a
+    // retry with a different buffer (SSL_R_BAD_WRITE_RETRY), which would leave
+    // the control channel permanently unwritable on this SSL*. total_written
+    // only advances on a positive return, so every retry below passes the
+    // original data/length.
+    //
+    // A peer that stops draining its socket (a receiver busy tearing the app
+    // down — the weak-link case this product exists for) shows up here as
+    // SSL_ERROR_WANT_WRITE, or as SSL_ERROR_SYSCALL with EAGAIN/WSAETIMEDOUT
+    // from the 6s SO_SNDTIMEO. Treating those as fatal, as this used to,
+    // abandoned the pending record while leaving is_connected_ true. The read
+    // loops already retry the same conditions; do the same here, and give up
+    // only once the channel is stopping or the peer has ignored us for longer
+    // than the retry budget.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(kWriteRetryBudgetMs);
+    size_t total_written = 0;
+    while (total_written < length) {
+      int ret = SSL_write(ssl_, data + total_written, static_cast<int>(length - total_written));
+      if (ret <= 0) {
+        const int err = SSL_get_error(ssl_, ret);
+        const int sock_err = SocketLastError();
+        const bool retryable = err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
+                               (err == SSL_ERROR_SYSCALL && SocketErrorIsTransient(sock_err));
+        if (retryable && !should_stop_.load() && is_connected_.load() &&
+            std::chrono::steady_clock::now() < deadline) {
+          continue;
+        }
+        LOG_ERROR << "SSL_write error: " << err;
+        failed = true;
+        // Publish the dead state while send_mutex_ is still held: Connect()
+        // reclaims this lock in ReleaseConnection() before it can publish a
+        // new connection, so this cannot mark a freshly established channel
+        // dead behind its back.
+        is_connected_ = false;
+        // A write cut short by our own Disconnect() is not a channel fault;
+        // Disconnect() reports that case itself.
+        report_dead = !should_stop_.load();
+        break;
       }
-      LOG_ERROR << "SSL_write error: " << err;
-      return false;
+      total_written += static_cast<size_t>(ret);
     }
-    total_written += static_cast<size_t>(ret);
   }
-  return true;
+  if (report_dead) {
+    // Outside send_mutex_ (a plain mutex): the status callback may call back
+    // into the channel. Without this the session keeps believing the channel
+    // is healthy and only recovers through the 6s heartbeat PONG timeout.
+    NotifyDisconnected("TLS write failed");
+  }
+  return !failed;
 }
 
 bool CastChannel::SendCastMessage(const std::string& namespace_, const std::string& payload_utf8,
@@ -662,13 +728,6 @@ bool CastChannel::ConnectVirtual(const std::string& destination_id, const std::s
   return SendCastMessage(kNamespaceConnection, payload.dump(), destination_id, source_id);
 }
 
-bool CastChannel::DisconnectVirtual(const std::string& destination_id,
-                                    const std::string& source_id) {
-  nlohmann::json payload;
-  payload["type"] = "CLOSE";
-  return SendCastMessage(kNamespaceConnection, payload.dump(), destination_id, source_id);
-}
-
 int CastChannel::LaunchApp(const std::string& app_id) {
   int req_id = next_request_id_++;
   nlohmann::json payload;
@@ -679,7 +738,11 @@ int CastChannel::LaunchApp(const std::string& app_id) {
   payload["supportedAppTypes"] = nlohmann::json::array({"WEB"});
 
   LOG_INFO << "Sending LAUNCH request for app " << app_id << " (requestId: " << req_id << ")...";
-  SendCastMessage(kNamespaceReceiver, payload.dump(), kPlatformReceiverId, kPlatformSenderId);
+  if (!SendCastMessage(
+          kNamespaceReceiver, payload.dump(), kPlatformReceiverId, kPlatformSenderId)) {
+    LOG_ERROR << "Failed to send LAUNCH request for app " << app_id;
+    return -1;
+  }
   return req_id;
 }
 
@@ -692,7 +755,11 @@ int CastChannel::StopApp(const std::string& session_id) {
 
   LOG_INFO << "Sending STOP request for session " << session_id << " (requestId: " << req_id
            << ")...";
-  SendCastMessage(kNamespaceReceiver, payload.dump(), kPlatformReceiverId, kPlatformSenderId);
+  if (!SendCastMessage(
+          kNamespaceReceiver, payload.dump(), kPlatformReceiverId, kPlatformSenderId)) {
+    LOG_ERROR << "Failed to send STOP request for session " << session_id;
+    return -1;
+  }
   return req_id;
 }
 
@@ -702,20 +769,33 @@ int CastChannel::RequestReceiverStatus() {
   payload["type"] = "GET_STATUS";
   payload["requestId"] = req_id;
 
-  SendCastMessage(kNamespaceReceiver, payload.dump(), kPlatformReceiverId, kPlatformSenderId);
+  if (!SendCastMessage(
+          kNamespaceReceiver, payload.dump(), kPlatformReceiverId, kPlatformSenderId)) {
+    LOG_ERROR << "Failed to send GET_STATUS request";
+    return -1;
+  }
   return req_id;
 }
 
 void CastChannel::ReceiveLoop() {
+  // Teardown can run from this thread's own callback, in which case
+  // ReleaseConnection() detaches instead of joining. Connect() increments the
+  // generation before it starts the next loop, so a detached loop can never
+  // read from the SSL* of a newer connection.
+  const uint32_t my_generation = generation_.load();
   uint8_t len_buf[4];
+  int undecodable_frames = 0;
 
-  while (!should_stop_.load() && is_connected_.load()) {
+  while (!should_stop_.load() && is_connected_.load() && generation_.load() == my_generation) {
     // Read 4-byte big-endian header
     size_t header_read = 0;
     while (header_read < 4) {
       int ret = SSL_read(ssl_, len_buf + header_read, static_cast<int>(4 - header_read));
       if (ret <= 0) {
-        if (should_stop_.load() || !is_connected_.load()) return;
+        if (should_stop_.load() || !is_connected_.load() ||
+            generation_.load() != my_generation) {
+          return;
+        }
         int err = SSL_get_error(ssl_, ret);
         // Transient retry, NOT a disconnect. The cast-channel socket uses a
         // 6s SO_RCVTIMEO, so when the control channel is idle (common while
@@ -760,7 +840,10 @@ void CastChannel::ReceiveLoop() {
       int ret =
           SSL_read(ssl_, payload_buf.data() + body_read, static_cast<int>(msg_len - body_read));
       if (ret <= 0) {
-        if (should_stop_.load() || !is_connected_.load()) return;
+        if (should_stop_.load() || !is_connected_.load() ||
+            generation_.load() != my_generation) {
+          return;
+        }
         int err = SSL_get_error(ssl_, ret);
         // Same transient-retry rationale as the header read: a 6s control-
         // channel idle timeout (WANT_READ) is not a disconnect. On Windows the
@@ -779,6 +862,7 @@ void CastChannel::ReceiveLoop() {
 
     proto::CastMessage msg;
     if (msg.ParseFromArray(payload_buf.data(), static_cast<int>(msg_len))) {
+      undecodable_frames = 0;
       std::string payload_str;
       const bool is_binary = msg.payload_type() == proto::CastMessage::BINARY;
       if (is_binary && msg.has_payload_binary()) {
@@ -828,18 +912,43 @@ void CastChannel::ReceiveLoop() {
       if (cb) {
         cb(msg.namespace_(), payload_str, msg.source_id(), msg.destination_id());
       }
+    } else {
+      // Every other failure on this path is logged and disconnects; a frame
+      // protoc cannot decode used to vanish without a trace, so the caller
+      // waited out its own request timeout with nothing in the log to explain
+      // it. It is not only corruption: the cast_channel.proto fields are
+      // proto2 required, so a receiver that sends an enum value this build
+      // does not know (a future protocol_version, say) leaves the field unset
+      // and makes an otherwise good message unparseable. Tolerate a stray
+      // frame, give up on a stream of them.
+      ++undecodable_frames;
+      LOG_WARN << "Undecodable CastMessage: " << msg_len << " bytes ("
+               << undecodable_frames << " in a row)";
+      if (undecodable_frames >= kMaxConsecutiveUndecodableFrames) {
+        is_connected_ = false;
+        NotifyDisconnected("Undecodable cast message");
+        return;
+      }
     }
   }
 }
 
 void CastChannel::HeartbeatLoop() {
-  while (!should_stop_.load() && is_connected_.load()) {
+  // Same generation guard as ReceiveLoop: a detached heartbeat loop must not
+  // keep pinging the SSL* of a newer connection.
+  const uint32_t my_generation = generation_.load();
+  while (!should_stop_.load() && is_connected_.load() && generation_.load() == my_generation) {
     // 40 x 50ms = 2.0 seconds
     for (int i = 0; i < 40; ++i) {
-      if (should_stop_.load() || !is_connected_.load()) return;
+      if (should_stop_.load() || !is_connected_.load() ||
+          generation_.load() != my_generation) {
+        return;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    if (should_stop_.load() || !is_connected_.load()) break;
+    if (should_stop_.load() || !is_connected_.load() || generation_.load() != my_generation) {
+      break;
+    }
 
     // 1. Platform keepalive
     SendCastMessage(

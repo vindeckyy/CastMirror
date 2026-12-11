@@ -25,13 +25,6 @@
 #ifndef DRM_FORMAT_NV12
 #define DRM_FORMAT_NV12 0x3231564e
 #endif
-#ifndef DRM_FORMAT_MOD_INVALID
-#define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
-#endif
-#ifndef DRM_FORMAT_MOD_LINEAR
-#define DRM_FORMAT_MOD_LINEAR 0ULL
-#endif
-#include <unistd.h>
 #include <sys/mman.h>
 #include <algorithm>
 #include <atomic>
@@ -72,8 +65,64 @@ void OnPortalSignal(GDBusConnection* conn, const gchar* sender_name, const gchar
   }
 }
 
-bool CallPortalRequest(GDBusConnection* conn, const char* method_name, GVariant* parameters,
+// Object path the portal uses for the org.freedesktop.portal.Request of a call
+// that carries `handle_token`:
+//   /org/freedesktop/portal/desktop/request/<sender>/<handle_token>
+// where <sender> is this process's unique bus name without the leading ':' and
+// with '.' replaced by '_'. The portal is required to honour the caller's
+// token, so the path is known before the call is issued — which is the only way
+// to subscribe to Request.Response in time, because a request that needs no
+// user interaction can answer before the method reply is delivered. Empty when
+// either part is unusable.
+std::string PredictedRequestPath(GDBusConnection* conn, const std::string& handle_token) {
+  const char* unique = g_dbus_connection_get_unique_name(conn);
+  if (!unique || unique[0] != ':' || handle_token.empty()) return std::string();
+  std::string sender(unique + 1);
+  std::replace(sender.begin(), sender.end(), '.', '_');
+  return std::string("/org/freedesktop/portal/desktop/request/") + sender + "/" + handle_token;
+}
+
+guint SubscribePortalResponse(GDBusConnection* conn, const char* object_path,
+                              PortalResponseData* resp_data) {
+  // No match rule: the request path is already per-sender, and subscribing
+  // before the method call means no AddMatch round-trip may sit between the
+  // subscription and the portal's signal.
+  return g_dbus_connection_signal_subscribe(conn,
+                                            "org.freedesktop.portal.Desktop",
+                                            "org.freedesktop.portal.Request",
+                                            "Response",
+                                            object_path,
+                                            nullptr,
+                                            G_DBUS_SIGNAL_FLAGS_NO_MATCH_RULE,
+                                            OnPortalSignal,
+                                            resp_data,
+                                            nullptr);
+}
+
+bool CallPortalRequest(GDBusConnection* conn, const char* method_name,
+                       const std::string& handle_token, GVariant* parameters,
                        GVariant** out_results) {
+  // Use a thread-local GMainContext so portal D-Bus waiting never collides
+  // with a GTK/GLib main loop running on the global default context. It is
+  // also where Request.Response is delivered: the subscription below captures
+  // this context, so a signal that arrives while call_sync is still blocking is
+  // queued here and dispatched by the loop started further down.
+  GMainContext* ctx = g_main_context_new();
+  g_main_context_push_thread_default(ctx);
+  GMainLoop* loop = g_main_loop_new(ctx, FALSE);
+  PortalResponseData resp_data;
+  resp_data.loop = loop;
+
+  // Subscribe before the call. The portal reports the result of CreateSession,
+  // SelectSources and Start only through Request.Response on the request
+  // object, and for the requests that need no user interaction it can be
+  // emitted before call_sync returns; subscribing afterwards lost that signal
+  // and left the initialiser code 1 in place after blocking this thread for the
+  // full 60 s timeout, reported as "permission denied".
+  std::string request_path = PredictedRequestPath(conn, handle_token);
+  guint sub_id =
+      request_path.empty() ? 0u : SubscribePortalResponse(conn, request_path.c_str(), &resp_data);
+
   GError* err = nullptr;
   GVariant* reply = g_dbus_connection_call_sync(conn,
                                                 "org.freedesktop.portal.Desktop",
@@ -90,30 +139,23 @@ bool CallPortalRequest(GDBusConnection* conn, const char* method_name, GVariant*
   if (!reply) {
     LOG_ERROR << "Portal " << method_name << " failed: " << (err ? err->message : "unknown");
     if (err) g_error_free(err);
+    if (sub_id) g_dbus_connection_signal_unsubscribe(conn, sub_id);
+    g_main_loop_unref(loop);
+    g_main_context_pop_thread_default(ctx);
+    g_main_context_unref(ctx);
     return false;
   }
 
+  // Follow the reply when the portal picked a different request object than the
+  // predicted one (older portal, or a token that was already taken). The
+  // prediction is what makes the subscription early, not a substitute for it.
   const char* request_handle = nullptr;
   g_variant_get(reply, "(&o)", &request_handle);
-
-  // Use a thread-local GMainContext so portal D-Bus waiting never collides
-  // with a GTK/GLib main loop running on the global default context.
-  GMainContext* ctx = g_main_context_new();
-  g_main_context_push_thread_default(ctx);
-  GMainLoop* loop = g_main_loop_new(ctx, FALSE);
-  PortalResponseData resp_data;
-  resp_data.loop = loop;
-
-  guint sub_id = g_dbus_connection_signal_subscribe(conn,
-                                                    "org.freedesktop.portal.Desktop",
-                                                    "org.freedesktop.portal.Request",
-                                                    "Response",
-                                                    request_handle,
-                                                    nullptr,
-                                                    G_DBUS_SIGNAL_FLAGS_NO_MATCH_RULE,
-                                                    OnPortalSignal,
-                                                    &resp_data,
-                                                    nullptr);
+  if (request_handle && request_path != request_handle) {
+    if (sub_id) g_dbus_connection_signal_unsubscribe(conn, sub_id);
+    request_path = request_handle;
+    sub_id = SubscribePortalResponse(conn, request_path.c_str(), &resp_data);
+  }
 
   // Timeout after 60 seconds (user interaction with screen-share dialog)
   GSource* timeout_source = g_timeout_source_new_seconds(60);
@@ -134,7 +176,7 @@ bool CallPortalRequest(GDBusConnection* conn, const char* method_name, GVariant*
 
   g_source_destroy(timeout_source);
   g_source_unref(timeout_source);
-  g_dbus_connection_signal_unsubscribe(conn, sub_id);
+  if (sub_id) g_dbus_connection_signal_unsubscribe(conn, sub_id);
   g_main_loop_unref(loop);
   g_main_context_pop_thread_default(ctx);
   g_main_context_unref(ctx);
@@ -186,6 +228,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
     last_source_ts_ = Clock::time_point{};
     last_emit_ts_ = Clock::time_point{};
     last_emit_now_ = Clock::time_point{};
+    last_budget_ts_ = Clock::time_point{};
 
     uint32_t node_id = 0;
     if (!RequestPortalSession(&node_id)) {
@@ -194,14 +237,44 @@ class PipeWirePortalCapture : public IDisplayCapture {
     }
 
     stream_failed_.store(false);
+    {
+      std::lock_guard<std::mutex> lk(start_mutex_);
+      start_reported_ = false;
+      start_ok_ = false;
+    }
     running_ = true;
     capture_thread_ =
         std::thread(&PipeWirePortalCapture::StreamLoop, this, node_id, target_fps_.load());
+
+    // Wait for the capture thread to report either "the stream is connected and
+    // its loop is about to run" or "gave up". Returning true as soon as the
+    // thread was created claimed a working capture for a PipeWire half that had
+    // already failed (no daemon, a stale portal node id, a rejected stream), and
+    // the session then sat in its 60 s first-frame timeout and blamed the
+    // screen-share dialog for it. Bounded, so a wedged PipeWire cannot wedge
+    // Start().
+    std::unique_lock<std::mutex> lk(start_mutex_);
+    if (!start_cv_.wait_for(lk, std::chrono::seconds(5), [this] { return start_reported_; })) {
+      LOG_ERROR << "PipeWire capture did not connect within 5 s";
+      lk.unlock();
+      Stop();
+      return false;
+    }
+    const bool connected = start_ok_;
+    lk.unlock();
+    if (!connected) {
+      LOG_ERROR << "Failed to start the PipeWire stream on the portal node " << node_id;
+      Stop();
+      return false;
+    }
     return true;
   }
 
   void Stop() override {
-    if (!running_.exchange(false)) return;
+    // No early return on running_: StreamLoop clears running_ itself on every
+    // early-exit path, and a still-joinable std::thread member that reaches its
+    // destructor calls std::terminate.
+    running_.store(false);
     {
       std::lock_guard<std::mutex> lk(loop_mutex_);
       if (pw_loop_) {
@@ -238,6 +311,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
         pw_loop_ = nullptr;
       }
     }
+    ClosePortalSession();
   }
 
   bool IsCapturing() const override { return running_.load(); }
@@ -271,10 +345,25 @@ class PipeWirePortalCapture : public IDisplayCapture {
   }
 
   // The xdg-desktop-portal ScreenCast interface advertises window capture
-  // when the compositor supports it. We probe once and cache the result.
+  // when the compositor supports it. Only a definitive answer is cached: the
+  // probe also fails when the session bus is unreachable or the portal is still
+  // activating (it is the first D-Bus traffic this process makes), and latching
+  // that transient failure hid window capture for the rest of the run.
   bool SupportsWindowCapture() const override {
-    std::call_once(window_support_once_,
-                   [this] { window_support_cached_ = ProbePortalWindowSupport(); });
+    std::lock_guard<std::mutex> lock(window_support_mutex_);
+    const auto now = Clock::now();
+    if (window_support_known_ || now < window_support_retry_after_) {
+      return window_support_cached_;
+    }
+    bool has_window = false;
+    if (ProbePortalWindowSupport(&has_window)) {
+      window_support_cached_ = has_window;
+      window_support_known_ = true;
+    } else {
+      // Retry, but not on every call: a probe with no portal to answer it
+      // blocks for its own timeout.
+      window_support_retry_after_ = now + std::chrono::seconds(10);
+    }
     return window_support_cached_;
   }
 
@@ -303,9 +392,12 @@ class PipeWirePortalCapture : public IDisplayCapture {
   // type. AvailableSourceTypes is a D-Bus property of
   // org.freedesktop.portal.ScreenCast, not a method: calling a
   // "GetAvailableSourceTypes" method always failed with UnknownMethod, so the
-  // Window toggle was hidden on every Wayland desktop. Returns false if the
-  // property is unavailable (older portal) and the UI hides the toggle.
-  static bool ProbePortalWindowSupport() {
+  // Window toggle was hidden on every Wayland desktop. Returns true when the
+  // portal answered with that property, i.e. when *out_has_window is a
+  // definitive answer; false when the probe itself failed, which says nothing
+  // about window support and must not be cached.
+  static bool ProbePortalWindowSupport(bool* out_has_window) {
+    *out_has_window = false;
     GError* err = nullptr;
     GDBusConnection* conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
     if (!conn) {
@@ -330,14 +422,52 @@ class PipeWirePortalCapture : public IDisplayCapture {
       return false;
     }
     uint32_t types = 0;
+    bool definitive = false;
     GVariant* value = nullptr;
     g_variant_get(reply, "(v)", &value);
     if (value && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
       types = g_variant_get_uint32(value);
+      definitive = true;
     }
     if (value) g_variant_unref(value);
     g_variant_unref(reply);
-    return (types & kPortalSourceWindow) != 0;
+    *out_has_window = (types & kPortalSourceWindow) != 0;
+    return definitive;
+  }
+
+  // The portal keeps the ScreenCast session (and the compositor-side stream)
+  // registered for as long as the app's session-bus connection lives unless it
+  // is closed explicitly. Every Start would otherwise leak one session.
+  void ClosePortalSession() {
+    if (session_path_.empty()) return;
+    GError* err = nullptr;
+    GDBusConnection* conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (!conn) {
+      LOG_WARN << "Could not reach the session bus to close the portal session: "
+               << (err ? err->message : "unknown");
+      if (err) g_error_free(err);
+      session_path_.clear();
+      return;
+    }
+    GVariant* reply = g_dbus_connection_call_sync(conn,
+                                                  "org.freedesktop.portal.Desktop",
+                                                  session_path_.c_str(),
+                                                  "org.freedesktop.portal.Session",
+                                                  "Close",
+                                                  nullptr,
+                                                  nullptr,
+                                                  G_DBUS_CALL_FLAGS_NONE,
+                                                  1000,
+                                                  nullptr,
+                                                  &err);
+    if (!reply) {
+      LOG_WARN << "Portal Session.Close failed: " << (err ? err->message : "unknown");
+      if (err) g_error_free(err);
+    } else {
+      g_variant_unref(reply);
+    }
+    g_object_unref(conn);
+    session_path_.clear();
   }
 
   bool RequestPortalSession(uint32_t* out_node_id) {
@@ -353,18 +483,21 @@ class PipeWirePortalCapture : public IDisplayCapture {
         "castmirror_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
 
     // 1. CreateSession
+    // Every ScreenCast method that answers through a Request object is given a
+    // handle_token here: it is what makes the request path predictable, and so
+    // the Response signal subscribable before the call is issued.
+    const std::string create_token = token_str + "_req";
     GVariantBuilder create_builder;
     g_variant_builder_init(&create_builder, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(
         &create_builder, "{sv}", "session_handle_token", g_variant_new_string(token_str.c_str()));
-    g_variant_builder_add(&create_builder,
-                          "{sv}",
-                          "handle_token",
-                          g_variant_new_string((token_str + "_req").c_str()));
+    g_variant_builder_add(
+        &create_builder, "{sv}", "handle_token", g_variant_new_string(create_token.c_str()));
 
     GVariant* create_results = nullptr;
     if (!CallPortalRequest(conn,
                            "CreateSession",
+                           create_token,
                            g_variant_new("(@a{sv})", g_variant_builder_end(&create_builder)),
                            &create_results)) {
       g_object_unref(conn);
@@ -379,7 +512,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
       g_object_unref(conn);
       return false;
     }
-    std::string session_path(session_handle);
+    session_path_ = session_handle;
     g_variant_unref(create_results);
 
     // 2. SelectSources
@@ -387,8 +520,13 @@ class PipeWirePortalCapture : public IDisplayCapture {
     // native picker for the requested kind; for Window the user chooses the
     // window in the system dialog (the requested_source_.id is ignored).
     const uint32_t source_types = PortalSourceTypesFor(requested_source_.kind);
+    const std::string select_token = token_str + "_select";
     GVariantBuilder select_builder;
     g_variant_builder_init(&select_builder, G_VARIANT_TYPE("a{sv}"));
+    // Without a handle_token the portal picks the request path itself and the
+    // Response cannot be awaited from this side of the call.
+    g_variant_builder_add(
+        &select_builder, "{sv}", "handle_token", g_variant_new_string(select_token.c_str()));
     g_variant_builder_add(&select_builder, "{sv}", "types", g_variant_new_uint32(source_types));
     g_variant_builder_add(&select_builder, "{sv}", "multiple", g_variant_new_boolean(FALSE));
     g_variant_builder_add(&select_builder,
@@ -424,30 +562,33 @@ class PipeWirePortalCapture : public IDisplayCapture {
     if (!CallPortalRequest(
             conn,
             "SelectSources",
+            select_token,
             g_variant_new(
-                "(o@a{sv})", session_path.c_str(), g_variant_builder_end(&select_builder)),
+                "(o@a{sv})", session_path_.c_str(), g_variant_builder_end(&select_builder)),
             &select_results)) {
       g_object_unref(conn);
+      ClosePortalSession();
       return false;
     }
     if (select_results) g_variant_unref(select_results);
 
     // 3. Start
+    const std::string start_token = token_str + "_start";
     GVariantBuilder start_builder;
     g_variant_builder_init(&start_builder, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&start_builder,
-                          "{sv}",
-                          "handle_token",
-                          g_variant_new_string((token_str + "_start").c_str()));
+    g_variant_builder_add(
+        &start_builder, "{sv}", "handle_token", g_variant_new_string(start_token.c_str()));
 
     GVariant* start_results = nullptr;
     if (!CallPortalRequest(
             conn,
             "Start",
+            start_token,
             g_variant_new(
-                "(os@a{sv})", session_path.c_str(), "", g_variant_builder_end(&start_builder)),
+                "(os@a{sv})", session_path_.c_str(), "", g_variant_builder_end(&start_builder)),
             &start_results)) {
       g_object_unref(conn);
+      ClosePortalSession();
       return false;
     }
 
@@ -457,6 +598,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
       LOG_ERROR << "No streams returned from ScreenCast.Start";
       g_variant_unref(start_results);
       g_object_unref(conn);
+      ClosePortalSession();
       return false;
     }
 
@@ -522,7 +664,21 @@ class PipeWirePortalCapture : public IDisplayCapture {
 
     g_variant_unref(start_results);
     g_object_unref(conn);
+    if (*out_node_id == 0) ClosePortalSession();
     return *out_node_id != 0;
+  }
+
+  // Reports the outcome of StreamLoop's setup to a Start() that is waiting for
+  // it. The first report wins: a stream error seconds into the cast must not
+  // rewrite a start that already succeeded.
+  void ReportStart(bool ok) {
+    {
+      std::lock_guard<std::mutex> lk(start_mutex_);
+      if (start_reported_) return;
+      start_reported_ = true;
+      start_ok_ = ok;
+    }
+    start_cv_.notify_all();
   }
 
   void StreamLoop(uint32_t node_id, int target_fps) {
@@ -530,6 +686,13 @@ class PipeWirePortalCapture : public IDisplayCapture {
       std::atomic<bool>& running;
       ~RunningGuard() { running.store(false); }
     } running_guard{running_};
+
+    // Every early return below leaves no usable stream, and Start() must not
+    // report success for it.
+    struct StartGuard {
+      PipeWirePortalCapture* self;
+      ~StartGuard() { self->ReportStart(false); }
+    } start_guard{this};
 
     static std::once_flag pw_init_once;
     std::call_once(pw_init_once, [] { pw_init(nullptr, nullptr); });
@@ -589,13 +752,11 @@ class PipeWirePortalCapture : public IDisplayCapture {
             self->negotiated_format_ = SPA_VIDEO_FORMAT_NV12;
             // NV12 has 1.5 bytes per pixel: Y stride + UV stride (same)
             self->stride_ = info.size.width;  // Y stride, UV same
-            self->is_dmabuf_negotiated_ = true;
             LOG_INFO << "PipeWire format negotiated: NV12 " << self->width_ << "x" << self->height_
                      << " (DMA-BUF zero-copy)";
           } else {
             self->negotiated_format_ = info.format;
             self->stride_ = info.size.width * 4;
-            self->is_dmabuf_negotiated_ = false;
             LOG_INFO << "PipeWire format negotiated: BGRx " << self->width_ << "x" << self->height_
                      << " (SW fallback)";
           }
@@ -627,6 +788,17 @@ class PipeWirePortalCapture : public IDisplayCapture {
         }
         self->frames_fresh_.fetch_add(1);
         self->MaybeLogFrameStats();
+
+        // Hold the compositor to the target fps. The negotiated SPA range tops
+        // out at 360/1 and the compositor owns the cadence, so without this
+        // budget SetTargetFps() was a no-op once Start() had returned and an
+        // adaptive downshift to 30 fps still copied, cursor-blended and encoded
+        // every 60 fps frame that arrived.
+        if (!self->FrameBudgetOpen()) {
+          self->frames_throttled_.fetch_add(1);
+          pw_stream_queue_buffer(self->pw_stream_, b);
+          return;
+        }
 
         // Extract cursor plane if present (SPA_META_Cursor)
         bool has_cursor = false;
@@ -731,82 +903,51 @@ class PipeWirePortalCapture : public IDisplayCapture {
         vf.cursor_height = cursor_h;
         vf.cursor_stride = cursor_stride;
 
-        bool handled = false;
-        // Phase 1.2: DMA-BUF NV12 zero-copy path – avoid BGRA shadow copy entirely.
-        // When portal negotiated DMA-BUF+NV12 and the buffer carries DmaBuf fds,
-        // import the wl_buffer fd into AV_HWDEVICE_TYPE_VAAPI hw_frames_ctx_ via
-        // the video_encoder's DRM PRIME mapping (0 extra GPU copies).
-        if (self->negotiated_format_ == SPA_VIDEO_FORMAT_NV12 && sbuf->n_datas > 0) {
-          bool is_dmabuf = false;
-          int fd = -1;
-          int stride = 0;
-          int offset_y = 0;
-          int offset_uv = 0;
-          uint64_t modifier = DRM_FORMAT_MOD_INVALID;
-          // PipeWire DmaBuf: each plane is a spa_data with type SPA_DATA_DmaBuf
-          // For NV12 single-file case, datas[0] holds the fd, chunk stride covers Y and UV.
-          // For multi-fd case, datas[0] Y, datas[1] UV with separate fds (we use first fd and offsets).
-          if (sbuf->datas[0].type == SPA_DATA_DmaBuf) {
-            is_dmabuf = true;
-            fd = sbuf->datas[0].fd;
-            if (sbuf->datas[0].chunk) {
-              stride = sbuf->datas[0].chunk->stride;
-              offset_y = sbuf->datas[0].chunk->offset;
-            }
-            if (sbuf->n_datas > 1 && sbuf->datas[1].type == SPA_DATA_DmaBuf) {
-              // Multi-fd NV12: UV plane is separate fd – we keep single fd model
-              // by using first fd and computing UV offset as height * stride.
-              // If second fd differs, we cannot represent with single fd, fallback to MemPtr path.
-              if (sbuf->datas[1].fd != fd) {
-                // Fallback: treat as SW copy (mmap both)
-                is_dmabuf = false;
-              } else {
-                if (sbuf->datas[1].chunk) {
-                  offset_uv = sbuf->datas[1].chunk->offset;
-                  // stride should be same; use first
-                }
-              }
-              // For modifier, assume linear if not negotiated; compositor may not provide modifier
-            } else {
-              // Single fd, UV offset is Y_size
-              if (stride > 0) {
-                offset_uv = stride * self->height_;
-                if (sbuf->datas[0].chunk) offset_uv += offset_y;
-              }
-            }
-            // Modifier: if info provided modifier, use it; else linear
-            // SPA not exposing modifier directly – keep INVALID sentinel
-            if (is_dmabuf && fd >= 0 && stride > 0) {
-              vf.is_dmabuf = true;
-              vf.dmabuf_fd =
-                  fd;  // note: PipeWire owns fd lifetime until queue, video_encoder will dup()
-              vf.dmabuf_stride = stride > 0 ? stride : self->width_;
-              vf.dmabuf_offset_y = offset_y;
-              vf.dmabuf_offset_uv = offset_uv;
-              vf.dmabuf_modifier = modifier;
-              vf.dmabuf_format = DRM_FORMAT_NV12;
-              vf.stride = stride;
-              // No BGRA shadow copy – directly queue hw frame
-              handled = true;
-              self->EmitFrame(std::move(vf));
-            }
-          }
-        }
-
-        if (!handled && sbuf->n_datas > 0) {
+        // There is no DMA-BUF zero-copy hand-off here. The frame callback only
+        // borrows this buffer: the session keeps a by-value copy of the frame
+        // and the encode thread reads its pixels later, while the buffer is
+        // queued back to the compositor at the end of this callback. Passing
+        // `sbuf->datas[0].fd` on therefore let the compositor overwrite the
+        // picture while VAAPI was still reading it (torn/ghosted frames), and
+        // let the fd be recycled under the encoder when the frame outlived
+        // Stop(). The SW path below copies from a mapping of the same buffer,
+        // so an NV12 DMA-BUF still reaches the encoder as NV12 (is_dmabuf with
+        // dmabuf_fd -1), just as pixels this object owns.
+        if (sbuf->n_datas > 0) {
           // SW fallback: MemPtr/MemFd/DmaBuf mmap copy
           const bool is_nv12 = (self->negotiated_format_ == SPA_VIDEO_FORMAT_NV12);
           int src_stride =
               self->stride_ > 0 ? self->stride_ : (is_nv12 ? self->width_ : self->width_ * 4);
+          // NV12 delivered as one spa_data per plane: the chroma rows are not
+          // behind the Y rows in datas[0], so they are read from datas[1] and
+          // stitched into the staging copy. A Y-only copy published with the
+          // single-plane layout would carry unrelated bytes as chroma.
+          const bool split_nv12 = is_nv12 && sbuf->n_datas > 1;
+          const uint8_t* uv_ptr = nullptr;
+          size_t uv_avail = 0;
+          void* uv_map = nullptr;
+          size_t uv_map_size = 0;
           auto finalize_sw_frame = [&](const uint8_t* ptr, size_t avail_bytes, int stride) {
             if (!ptr || avail_bytes == 0 || stride <= 0) return;
-            const size_t min_needed = is_nv12
-                                          ? (static_cast<size_t>(stride) * self->height_ * 3 / 2)
-                                          : (static_cast<size_t>(stride) * self->height_);
+            const size_t y_bytes = static_cast<size_t>(stride) * self->height_;
+            // Chroma has (height+1)/2 rows; height*3/2 is one stride short for
+            // an odd height, and GpuProcessor then rejects every frame.
+            const size_t uv_bytes =
+                is_nv12 ? static_cast<size_t>(stride) * ((self->height_ + 1) / 2) : 0;
+            const size_t min_needed = y_bytes + uv_bytes;
             size_t copy_size = std::min(avail_bytes, min_needed);
             if (copy_size == 0) return;
-            // assign(), not resize()+memcpy(): resize zero-fills ~22 MB first.
-            vf.data.assign(ptr, ptr + copy_size);
+            if (split_nv12) {
+              // Datas[1] unwired or Y plane short: no frame, never a false
+              // contiguous NV12.
+              if (!uv_ptr || uv_avail == 0 || copy_size < y_bytes) return;
+              vf.data.reserve(min_needed);
+              vf.data.insert(vf.data.end(), ptr, ptr + y_bytes);
+              vf.data.insert(vf.data.end(), uv_ptr, uv_ptr + std::min(uv_avail, uv_bytes));
+            } else {
+              // assign(), not resize()+memcpy(): resize zero-fills ~22 MB first.
+              vf.data.assign(ptr, ptr + copy_size);
+            }
             vf.width = self->width_;
             vf.height = self->height_;
             vf.stride = stride;
@@ -819,8 +960,13 @@ class PipeWirePortalCapture : public IDisplayCapture {
               vf.dmabuf_offset_uv = stride * self->height_;
               vf.dmabuf_format = DRM_FORMAT_NV12;
             } else {
+              // The blend writes every pixel of rows [0, height): it needs a
+              // buffer that large and a stride that holds a whole pixel.
+              const size_t dst_bytes =
+                  static_cast<size_t>(vf.stride) * static_cast<size_t>(vf.height);
               if (self->show_cursor_.load() && vf.has_cursor && !vf.cursor_data.empty() &&
-                  vf.cursor_width > 0 && vf.cursor_height > 0 && vf.cursor_stride > 0) {
+                  vf.cursor_width > 0 && vf.cursor_height > 0 && vf.cursor_stride > 0 &&
+                  vf.stride >= vf.width * 4 && vf.data.size() >= dst_bytes) {
                 const bool is_rgba = (cursor_format == SPA_VIDEO_FORMAT_RGBA);
                 const int ox = vf.cursor_x - vf.cursor_hotspot_x;
                 const int oy = vf.cursor_y - vf.cursor_hotspot_y;
@@ -862,6 +1008,34 @@ class PipeWirePortalCapture : public IDisplayCapture {
             self->EmitFrame(std::move(vf));
           };
 
+          if (split_nv12) {
+            const struct spa_data& uv = sbuf->datas[1];
+            const size_t uv_off = uv.chunk ? static_cast<size_t>(uv.chunk->offset) : 0;
+            if (uv.type == SPA_DATA_MemPtr && uv.data) {
+              const size_t uv_max = static_cast<size_t>(uv.maxsize);
+              uv_ptr = static_cast<const uint8_t*>(uv.data) + uv_off;
+              uv_avail = uv.chunk && uv.chunk->size > 0
+                             ? static_cast<size_t>(uv.chunk->size)
+                             : (uv_max > uv_off ? uv_max - uv_off : 0);
+            } else if ((uv.type == SPA_DATA_MemFd || uv.type == SPA_DATA_DmaBuf) && uv.fd >= 0) {
+              const size_t uv_chunk = uv.chunk ? static_cast<size_t>(uv.chunk->size) : 0;
+              uv_map_size = uv.maxsize ? uv.maxsize : (uv_off + uv_chunk);
+              if (uv_map_size == 0) {
+                uv_map_size = static_cast<size_t>(src_stride) * ((self->height_ + 1) / 2);
+              }
+              if (uv_map_size > uv_off) {
+                const int flags = uv.type == SPA_DATA_MemFd ? MAP_PRIVATE : MAP_SHARED;
+                void* mapped = mmap(nullptr, uv_map_size, PROT_READ, flags, uv.fd, 0);
+                if (mapped != MAP_FAILED) {
+                  uv_map = mapped;
+                  uv_ptr = static_cast<const uint8_t*>(mapped) + uv_off;
+                  uv_avail = std::min(uv_chunk > 0 ? uv_chunk : (uv_map_size - uv_off),
+                                      uv_map_size - uv_off);
+                }
+              }
+            }
+          }
+
           if (sbuf->datas[0].type == SPA_DATA_MemPtr && sbuf->datas[0].data) {
             const uint8_t* src_data = static_cast<const uint8_t*>(sbuf->datas[0].data);
             if (sbuf->datas[0].chunk && sbuf->datas[0].chunk->stride > 0) {
@@ -870,6 +1044,9 @@ class PipeWirePortalCapture : public IDisplayCapture {
             size_t src_size = sbuf->datas[0].chunk && sbuf->datas[0].chunk->size > 0
                                   ? sbuf->datas[0].chunk->size
                                   : static_cast<size_t>(src_stride) * self->height_;
+            if (sbuf->datas[0].maxsize != 0) {
+              src_size = std::min(src_size, static_cast<size_t>(sbuf->datas[0].maxsize));
+            }
             finalize_sw_frame(src_data, src_size, src_stride);
           } else if (sbuf->datas[0].type == SPA_DATA_MemFd && sbuf->datas[0].fd >= 0 &&
                      sbuf->datas[0].chunk) {
@@ -907,6 +1084,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
               }
             }
           }
+          if (uv_map) munmap(uv_map, uv_map_size);
         }
 
         pw_stream_queue_buffer(self->pw_stream_, b);
@@ -1010,15 +1188,34 @@ class PipeWirePortalCapture : public IDisplayCapture {
       LOG_WARN << "Could not create the idle re-send timer; a still screen may stall the cast";
     }
 
+    // The stream is connected and its loop is about to run: this is what
+    // Start() waits for. From here on a failure is a runtime error, reported
+    // through the stream state, not a start that never happened.
     if (running_.load()) {
+      ReportStart(true);
       pw_main_loop_run(pw_loop_);
     }
   }
 
-  // Hands a frame to the session. Frames that own their pixels (BGRx, or an
-  // NV12 CPU copy) are kept so ResendIdleFrame() can repeat them; a DMA-BUF
-  // frame only borrows the PipeWire buffer's fd until the buffer is queued
-  // back, so it is not kept.
+  // True when the frame cadence the adaptive controller asked for allows
+  // another frame now. One target-fps interval per frame, with 10% slack so two
+  // independent 60 Hz clocks (compositor and target) cannot beat against each
+  // other into dropping every second frame.
+  bool FrameBudgetOpen() {
+    const auto now = Clock::now();
+    const int fps = target_fps_.load();
+    const auto interval = std::chrono::microseconds(1000000 / (fps > 0 ? fps : 60));
+    if (last_budget_ts_ != Clock::time_point{} && now - last_budget_ts_ < interval * 9 / 10) {
+      return false;
+    }
+    last_budget_ts_ = now;
+    return true;
+  }
+
+  // Hands a frame to the session and keeps it so ResendIdleFrame() can repeat
+  // it. Every frame emitted here owns its pixels (an NV12 DMA-BUF is copied out
+  // of its mapping above), so the copy of the frame is always a valid re-send
+  // source: a still screen stays alive instead of tripping the stall detector.
   void EmitFrame(CapturedVideoFrame&& vf) {
     FrameCallback cb;
     {
@@ -1028,10 +1225,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
     if (cb) cb(vf);
 
     // Built outside the lock: this is a full-frame allocation.
-    std::shared_ptr<CapturedVideoFrame> keep;
-    if (!vf.is_dmabuf || vf.dmabuf_fd < 0) {
-      keep = std::make_shared<CapturedVideoFrame>(std::move(vf));
-    }
+    auto keep = std::make_shared<CapturedVideoFrame>(std::move(vf));
     std::lock_guard<std::mutex> lk(last_frame_mutex_);
     last_emit_ = Clock::now();
     last_frame_ = std::move(keep);
@@ -1040,7 +1234,13 @@ class PipeWirePortalCapture : public IDisplayCapture {
   // Runs on the PipeWire main loop. The callback is called with no lock held,
   // so a slow callback cannot hold up fresh frames or Stop().
   void ResendIdleFrame() {
-    if (!running_.load() || stream_failed_.load()) return;
+    if (!running_.load()) {
+      // Stop() can quit before pw_main_loop_run() starts, and that call clears
+      // the quit flag again, so quit from inside the loop as well.
+      if (pw_loop_) pw_main_loop_quit(pw_loop_);
+      return;
+    }
+    if (stream_failed_.load()) return;
     // Also log from the timer: a compositor that stops sending frames never
     // runs the process callback, and that silence is what the line is for.
     MaybeLogFrameStats();
@@ -1090,10 +1290,11 @@ class PipeWirePortalCapture : public IDisplayCapture {
     const double secs = static_cast<double>(now_ms - last) / 1000.0;
     const uint64_t fresh = frames_fresh_.exchange(0);
     const uint64_t empty = frames_empty_.exchange(0);
+    const uint64_t throttled = frames_throttled_.exchange(0);
     const uint64_t resent = frames_resent_.exchange(0);
     LOG_INFO << "PipeWire capture: " << static_cast<double>(fresh) / secs
-             << " fps from compositor, " << empty << " empty/corrupt buffers skipped, " << resent
-             << " idle re-sends";
+             << " fps from compositor, " << empty << " empty/corrupt buffers skipped, "
+             << throttled << " over target fps dropped, " << resent << " idle re-sends";
   }
 
   // Idle re-send cadence: well inside the session's 400 ms stall warning, but
@@ -1109,12 +1310,23 @@ class PipeWirePortalCapture : public IDisplayCapture {
   std::mutex loop_mutex_;
   FrameCallback callback_;
 
+  // StreamLoop's first handshake with Start(): reported_ turns true once the
+  // setup outcome is in, ok_ says whether the stream is usable.
+  std::mutex start_mutex_;
+  std::condition_variable start_cv_;
+  bool start_reported_ = false;
+  bool start_ok_ = false;
+
   struct pw_main_loop* pw_loop_ = nullptr;
   struct pw_context* pw_context_ = nullptr;
   struct pw_core* pw_core_ = nullptr;
   struct pw_stream* pw_stream_ = nullptr;
   struct spa_hook stream_listener_{};
   struct spa_source* resend_timer_ = nullptr;
+
+  // Handle of the live org.freedesktop.portal.Session, closed by
+  // ClosePortalSession(). Empty when no session is open.
+  std::string session_path_;
 
   // Token from this capture object's own portal session. CastSession makes a
   // new capture object per cast and reuses it across reconnects, so this is
@@ -1123,13 +1335,14 @@ class PipeWirePortalCapture : public IDisplayCapture {
   std::string session_restore_token_kind_;
 
   std::mutex last_frame_mutex_;
-  // The last frame that owns its pixels, kept for idle re-send. Null when
-  // there is none (nothing yet, or the last frame borrowed a DMA-BUF fd).
+  // The last frame handed to the session, kept for idle re-send. Null only
+  // until the first frame arrives, or after Stop() dropped it.
   std::shared_ptr<CapturedVideoFrame> last_frame_;
 
   std::atomic<bool> stream_failed_{false};
   std::atomic<uint64_t> frames_fresh_{0};
   std::atomic<uint64_t> frames_empty_{0};
+  std::atomic<uint64_t> frames_throttled_{0};
   std::atomic<uint64_t> frames_resent_{0};
   std::atomic<int64_t> stats_logged_ms_{0};
 
@@ -1137,13 +1350,15 @@ class PipeWirePortalCapture : public IDisplayCapture {
   int height_ = 0;
   int stride_ = 0;
   enum spa_video_format negotiated_format_ = SPA_VIDEO_FORMAT_UNKNOWN;
-  bool is_dmabuf_negotiated_ = false;
   std::atomic<int> target_fps_{60};
   using Clock = std::chrono::steady_clock;
   int64_t last_pts_ns_ = 0;
   Clock::time_point last_source_ts_{};
   Clock::time_point last_emit_ts_{};
   Clock::time_point last_emit_now_{};
+  // Last frame the target-fps budget let through. Process callback only, so it
+  // never holds back an idle re-send.
+  Clock::time_point last_budget_ts_{};
   // When a frame last reached the session, fresh or re-sent (last_frame_mutex_).
   Clock::time_point last_emit_{};
 
@@ -1152,9 +1367,13 @@ class PipeWirePortalCapture : public IDisplayCapture {
   // Start response stream props). ActiveSource() returns resolved when set.
   CaptureSource requested_source_{CaptureSourceKind::kMonitor, 0, "Wayland"};
   std::optional<CaptureSource> resolved_source_;
-  // Cached window-support probe (mutable so the const override can lazily probe).
-  mutable std::once_flag window_support_once_;
+  // Window-support probe state (mutable so the const override can lazily probe).
+  // known_ marks a definitive answer; retry_after_ spaces the retries of a
+  // probe that failed without answering.
+  mutable std::mutex window_support_mutex_;
+  mutable bool window_support_known_ = false;
   mutable bool window_support_cached_ = false;
+  mutable Clock::time_point window_support_retry_after_{};
 };
 
 std::unique_ptr<IDisplayCapture> CreateWaylandPortalCapture() {

@@ -33,7 +33,9 @@ class DisplayCaptureWgc : public IDisplayCapture {
   // Shown in the UI as capture detail, so it names what is really capturing.
   std::string BackendName() const override {
 #if defined(_WIN32)
-    if (wgc_window_) return "windows_graphics_capture";
+    // Reads the published flag, not wgc_window_: Stop() replaces the source on a
+    // different thread while stats polling calls this one.
+    if (using_wgc_.load()) return "windows_graphics_capture";
 #endif
     return "windows_desktop_duplication";
   }
@@ -93,6 +95,9 @@ class DisplayCaptureWgc : public IDisplayCapture {
   RECT output_rect_{};  // duplicated output's virtual-screen rect
   HWND target_hwnd_ = nullptr;  // non-null in window-capture mode
   std::unique_ptr<WgcWindowSource> wgc_window_;  // set when the window is captured through WGC
+  // Published as data because BackendName() is polled from the stats thread while
+  // Start()/Stop() replace or reset the source above on another thread.
+  std::atomic<bool> using_wgc_{false};
   bool source_lost_emitted_ = false;
 
   // Present-age diagnostic accumulator, touched only by the capture worker.
@@ -124,6 +129,9 @@ class DisplayCaptureWgc : public IDisplayCapture {
 
   HDC cursor_dc_ = nullptr;
   HBITMAP cursor_bitmap_ = nullptr;
+  // The DC's own bitmap, replaced when the DIB is selected in; a bitmap selected
+  // into a DC cannot be deleted, so this is selected back before the DIB is freed.
+  HGDIOBJ cursor_old_bitmap_ = nullptr;
   void* cursor_bits_ = nullptr;
   int cursor_dib_w_ = 0;
   int cursor_dib_h_ = 0;

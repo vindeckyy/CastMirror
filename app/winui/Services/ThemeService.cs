@@ -16,8 +16,6 @@ namespace CastMirror.Services
         private static readonly List<WeakReference<FrameworkElement>> Roots = new();
         private static string _theme = string.Empty;
 
-        public static string Current => _theme;
-
         /// <summary>The theme as an element value, for content that lives outside a registered root (dialogs).</summary>
         public static ElementTheme RequestedTheme => _theme switch
         {

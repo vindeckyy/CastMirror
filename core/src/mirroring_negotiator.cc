@@ -57,7 +57,8 @@ std::string MirroringNegotiator::CreateOfferJson(int seq_num, const StreamStats&
                                                  const StreamEncryptionKeys& video_keys,
                                                  const StreamEncryptionKeys& audio_keys,
                                                  VideoCodec video_codec, int target_delay_ms,
-                                                 int audio_bitrate_bps) {
+                                                 int audio_bitrate_bps,
+                                                 int max_video_bitrate_kbps) {
   nlohmann::json offer_root;
   offer_root["type"] = "OFFER";
   offer_root["seqNum"] = seq_num;
@@ -90,6 +91,12 @@ std::string MirroringNegotiator::CreateOfferJson(int seq_num, const StreamStats&
 
   const int fps = video_settings.current_framerate > 0 ? video_settings.current_framerate : 60;
   const int64_t video_bps = static_cast<int64_t>(video_settings.bitrate_kbps) * 1000LL;
+  // The receiver sizes its decoder and jitter buffer from maxBitRate. The
+  // adaptive controller is allowed to ramp up to the user's cap, so advertising
+  // only the preset's starting bitrate understates the stream it will actually
+  // receive.
+  const int64_t video_max_bps =
+      std::max<int64_t>(video_settings.bitrate_kbps, max_video_bitrate_kbps) * 1000LL;
   nlohmann::json video_stream;
   video_stream["index"] = stream_idx++;
   video_stream["type"] = "video_source";
@@ -101,7 +108,7 @@ std::string MirroringNegotiator::CreateOfferJson(int seq_num, const StreamStats&
   video_stream["timeBase"] = "1/90000";
   video_stream["maxFrameRate"] = std::to_string(fps) + "/1";
   // Cast's maxBitRate is in bits per second, the same unit as bitRate above.
-  video_stream["maxBitRate"] = video_bps;
+  video_stream["maxBitRate"] = video_max_bps;
   video_stream["targetDelay"] = delay_ms;
   video_stream["aesKey"] = video_keys.aes_key_hex;
   video_stream["aesIvMask"] = video_keys.aes_iv_mask_hex;
@@ -238,6 +245,10 @@ bool MirroringNegotiator::ParseAnswerJson(const std::string& answer_json,
     }
 
     out_params = NegotiatedSessionParams{};
+    // The offer advertises SSRC 1 for audio and 2 for video. Seed both so a
+    // stream the receiver did not accept is never built with SSRC 0.
+    out_params.audio_stream.sender_ssrc = 1;
+    out_params.video_stream.sender_ssrc = 2;
     out_params.receiver_udp_port = static_cast<uint16_t>(udp_port);
 
     for (size_t i = 0; i < send_indexes.size(); ++i) {
@@ -261,6 +272,13 @@ bool MirroringNegotiator::ParseAnswerJson(const std::string& answer_json,
         out_params.video_stream.rtp_payload_type = 96;
         out_params.video_stream.keys = video_keys;
       }
+    }
+
+    // Mirroring always offers a video stream; an ANSWER that accepts none is
+    // unusable and must not start an audio-only pipeline.
+    if (!out_params.has_video) {
+      LOG_ERROR << "ANSWER accepted no video send index; mirroring requires video";
+      return false;
     }
 
     LOG_INFO << "Successfully negotiated Cast Mirroring session! UDP Port: "

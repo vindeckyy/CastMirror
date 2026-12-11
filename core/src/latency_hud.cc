@@ -172,14 +172,17 @@ void LatencyHud::Render(CapturedVideoFrame& frame) {
 
   uint64_t secs = elapsed_ms / 1000;
   uint64_t ms = elapsed_ms % 1000;
-  uint64_t mins = secs / 60;
+  // Hours are part of the reading: s_origin_time is the process origin, so an
+  // elapsed time past one hour used to fold back to "00:xx" every 60 minutes.
+  uint64_t hours = secs / 3600;
+  uint64_t mins = (secs / 60) % 60;
   secs = secs % 60;
-  mins = mins % 60;
 
   char time_buf[64];
   std::snprintf(time_buf,
                 sizeof(time_buf),
-                "TIME: %02llu:%02llu.%03llu",
+                "TIME: %02llu:%02llu:%02llu.%03llu",
+                static_cast<unsigned long long>(hours),
                 static_cast<unsigned long long>(mins),
                 static_cast<unsigned long long>(secs),
                 static_cast<unsigned long long>(ms));
@@ -223,7 +226,9 @@ void LatencyHud::Render(CapturedVideoFrame& frame) {
              badge_x + 10,
              badge_y + 8,
              time_buf,
-             0xFF00FFFF);  // Bright yellow
+             // 0xAARRGGBB: this is yellow, and it keeps the stopwatch line
+             // distinct from the cyan-ish border above it.
+             0xFFFFFF00);
   DrawString(frame.data.data(),
              frame.stride,
              frame.width,

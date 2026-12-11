@@ -35,7 +35,6 @@ class CastTransport {
 
   bool Start(const std::string& receiver_ip, uint16_t receiver_udp_port);
   void Stop();
-  bool IsRunning() const;
 
   // Transmit an array of RTP packets for a frame
   bool SendPackets(const std::vector<RtpPacket>& packets);
@@ -55,9 +54,10 @@ class CastTransport {
   static constexpr int kPacingIntervalMs = 2;
   static constexpr double kRttEwmaAlpha = 0.2;  // EWMA: rtt = 0.8*old + 0.2*sample
   static constexpr double kRttEwmaKeep = 0.8;
-  static constexpr double kJitterEwmaAlpha = 0.1;  // jitter = 0.9*old + 0.1*|sample-old|
-  static constexpr double kJitterEwmaKeep = 0.9;
   static constexpr int kRetransmitSuppressMs = 80;
+  // A PLI is a recovery request, so it cannot wait out the full 1s keyframe
+  // limiter; 100ms still collapses a PLI storm into one IDR.
+  static constexpr int kPliKeyframeSuppressMs = 100;
 
  private:
   struct SenderReportState {
@@ -69,6 +69,12 @@ class CastTransport {
 
   void ReceiveLoop();
   void RetransmitPacket(uint32_t ssrc, uint32_t frame_id, uint16_t packet_id);
+  // Rate-limited request for a fresh keyframe, suppressed for `suppress_ms`
+  // after the last granted request. Used when the receiver asks for a packet
+  // that has already left the retransmit cache: retransmitting is impossible,
+  // and without an IDR the receiver can sit on a frozen picture until its own
+  // recovery timer, if it has one.
+  void RequestKeyframe(const char* reason, int suppress_ms = 1000);
   // rtp_timestamp and capture_time describe the frame just sent; the report
   // itself carries the send instant and that frame's RTP timestamp advanced to
   // it at rtp_timebase Hz.
@@ -80,7 +86,6 @@ class CastTransport {
   bool ConsumePacingTokens(size_t packet_count);
 
   std::string receiver_ip_;
-  uint16_t receiver_port_ = 0;
   int socket_fd_ = -1;
   struct sockaddr_in dest_addr_{};
   std::map<uint32_t, SenderReportState> sr_state_;
@@ -96,6 +101,9 @@ class CastTransport {
   // Retransmission cache: ssrc -> frame_id -> packet_id -> RtpPacket
   std::map<uint32_t, std::map<uint32_t, std::map<uint16_t, RtpPacket>>> packet_cache_;
   std::map<uint32_t, uint32_t> last_sent_frame_id_;
+  // Media SSRC of the most recent video frame; a NACK miss here means the
+  // receiver's picture is missing data and needs a fresh keyframe.
+  uint32_t video_ssrc_ = 0;
   // Suppress duplicate retransmissions for the same packet within a short
   // receiver retry interval: ssrc -> frame -> packet -> last send time.
   std::map<uint32_t, std::map<uint32_t, std::map<uint16_t, std::chrono::steady_clock::time_point>>>
@@ -104,11 +112,10 @@ class CastTransport {
   PliCallback pli_callback_;
   FeedbackCallback feedback_callback_;
 
-  // Phase 2: pacing token bucket (maxBurst 10 per 2ms) + EWMA RTT/jitter
+  // Phase 2: pacing token bucket (maxBurst 10 per 2ms) + EWMA RTT
   double pacing_tokens_ = static_cast<double>(kPacingMaxBurst);
   std::chrono::steady_clock::time_point pacing_last_refill_{};
   double ewma_rtt_ms_ = 0.0;
-  double ewma_jitter_ms_ = 0.0;
   bool ewma_initialized_ = false;
 
   // Performance metrics
@@ -117,11 +124,11 @@ class CastTransport {
   uint32_t total_nacks_received_ = 0;
   uint32_t total_pli_received_ = 0;
   double last_rtt_ms_ = 0.0;
-  double last_jitter_ms_ = 0.0;
   double last_loss_fraction_ = 0.0;
   std::chrono::steady_clock::time_point session_start_time_;
   std::chrono::steady_clock::time_point last_udp_drop_log_{};
   std::chrono::steady_clock::time_point last_drop_warn_{};
+  std::chrono::steady_clock::time_point last_keyframe_request_{};
   uint32_t udp_drops_since_log_ = 0;
   mutable std::chrono::steady_clock::time_point fps_sample_time_{};
   mutable uint32_t fps_sample_frames_ = 0;

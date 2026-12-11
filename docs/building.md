@@ -38,7 +38,7 @@ ctest --test-dir build --output-on-failure
 dotnet test tests\winui\CastMirror.Tests.csproj
 ```
 
-The native suite defines 271 cases across 31 source files in `tests/CMakeLists.txt` (on Windows, `test_portal_source.cc` is excluded because it is Linux-only, and cases that need an interactive desktop skip themselves on a runner that has none). The .NET tests cover the client's pure logic (update check, diagnostics bundle, crash-file handling, settings DTO, and translation parity across `en`/`es`/`de`/`fr`) and run anywhere.
+The native suite defines 288 cases across 32 source files in `tests/CMakeLists.txt` (on Windows, `test_portal_source.cc` is excluded because it is Linux-only, and cases that need an interactive desktop skip themselves on a runner that has none). The .NET tests cover the client's pure logic (update check, diagnostics bundle, crash-file handling, settings DTO, and translation parity across `en`/`es`/`de`/`fr`) and run anywhere.
 
 `CASTMIRROR_ALLOW_SYNTHETIC_CAPTURE=1` lets a session use generated video and audio when real capture is unavailable. The test binary sets it. Real sessions never fall back to it.
 

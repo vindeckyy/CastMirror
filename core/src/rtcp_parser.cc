@@ -63,7 +63,7 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
       // Try to still parse length to skip, but if length is unreasonable, break
       uint16_t words = ReadUint16BE(&data[offset + 2]);
       size_t block_len = (static_cast<size_t>(words) + 1) * 4;
-      if (block_len < 4 || offset + block_len > length) {
+      if (offset + block_len > length) {
         break;
       }
       offset += block_len;
@@ -73,12 +73,8 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
     uint16_t words = ReadUint16BE(&data[offset + 2]);
     size_t block_len = (static_cast<size_t>(words) + 1) * 4;
 
-    if (block_len < 4 || offset + block_len > length) {
+    if (offset + block_len > length) {
       break;  // Truncated / malformed packet -> stop parsing, return what we have
-    }
-    // Guard against block_len ==0 infinite loop (words==0xFFFF could overflow, but we already checked >length)
-    if (block_len == 0) {
-      break;
     }
 
     uint8_t count_or_subtype = b0 & 0x1F;
@@ -87,23 +83,28 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
     if (pt == 201) {  // Receiver Report
       if (block_len >= 8) {
         out_feedback.receiver_ssrc = ReadUint32BE(&block[4]);
-        if (count_or_subtype > 0 && block_len >= 32) {
-          // Report block: ensure we don't read beyond block_len
-          out_feedback.has_report_block = true;
-          out_feedback.fraction_lost = static_cast<double>(block[12]) / 256.0;
-          out_feedback.cumulative_lost = (static_cast<uint32_t>(block[13]) << 16) |
-                                         (static_cast<uint32_t>(block[14]) << 8) |
-                                         static_cast<uint32_t>(block[15]);
-          out_feedback.jitter = ReadUint32BE(&block[20]);
+        // Report block n starts at 8 + 24*n and is SSRC_n(4), fraction lost(1),
+        // cumulative lost(3), extended highest seq(4), jitter(4), LSR(4),
+        // DLSR(4). An RR may describe up to 31 sources, so parse every complete
+        // block and report it with the SSRC it belongs to; the scalar fields
+        // keep their historical meaning (block 0 of the last RR).
+        for (int i = 0; i < count_or_subtype; ++i) {
+          const size_t rb_offset = 8 + 24 * static_cast<size_t>(i);
+          if (rb_offset + 24 > block_len) break;  // truncated report block
+          const uint8_t* rb = &block[rb_offset];
+          RtcpReportBlock report;
+          report.ssrc = ReadUint32BE(&rb[0]);
+          report.fraction_lost = static_cast<double>(rb[4]) / 256.0;
+          report.jitter = ReadUint32BE(&rb[12]);
 
-          // RFC 3550 6.4.1 round-trip time. LSR (report block bytes 24..27) is
+          // RFC 3550 6.4.1 round-trip time. LSR (report block bytes 16..19) is
           // the middle 32 bits of the NTP timestamp from our last Sender Report;
-          // DLSR (bytes 28..31) is the delay between the receiver receiving that
+          // DLSR (bytes 20..23) is the delay between the receiver receiving that
           // SR and emitting this RR, in 1/65536 s. Therefore
           //   rtt = (now_mid32 - LSR - DLSR) / 65536 s
           // with now_mid32 = ((unix_seconds + 2208988800) << 16) | ntp_fraction.
-          const uint32_t lsr = ReadUint32BE(&block[24]);
-          const uint32_t dlsr = ReadUint32BE(&block[28]);
+          const uint32_t lsr = ReadUint32BE(&rb[16]);
+          const uint32_t dlsr = ReadUint32BE(&rb[20]);
           if (lsr != 0) {  // 0 => receiver has not seen a Sender Report from us yet
             const auto now_epoch = std::chrono::system_clock::now().time_since_epoch();
             const uint64_t now_us = static_cast<uint64_t>(
@@ -116,13 +117,24 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
             // DLSR and is ignored rather than reported as a huge RTT.
             const int32_t delta = static_cast<int32_t>(now_mid32 - lsr - dlsr);
             if (delta > 0) {
-              double rtt_ms = (static_cast<double>(delta) / 65536.0) * 1000.0;
-              constexpr double kMaxSaneRttMs = 3000.0;  // clamp bogus values
-              if (rtt_ms > kMaxSaneRttMs) rtt_ms = kMaxSaneRttMs;
-              out_feedback.rtt_ms = rtt_ms;
-              out_feedback.has_rtt = true;
+              const double rtt_ms = (static_cast<double>(delta) / 65536.0) * 1000.0;
+              constexpr double kMaxSaneRttMs = 3000.0;
+              if (rtt_ms <= kMaxSaneRttMs) {
+                report.rtt_ms = rtt_ms;
+                report.has_rtt = true;
+              }
             }
           }
+
+          if (i == 0) {
+            out_feedback.has_report_block = true;
+            out_feedback.report_ssrc = report.ssrc;
+            out_feedback.fraction_lost = report.fraction_lost;
+            out_feedback.jitter = report.jitter;
+            out_feedback.rtt_ms = report.rtt_ms;
+            out_feedback.has_rtt = report.has_rtt;
+          }
+          out_feedback.report_blocks.push_back(report);
         }
         parsed_any = true;
       }
@@ -130,15 +142,21 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
       // SDES (Source Description) - not used for Cast, but fuzz corpus may contain it.
       // We treat it as successfully skipped, not as feedback. Do not set parsed_any.
       // Ensure we don't misinterpret SDES as CAST.
-    } else if (pt == 204 || pt == 206) {  // Application defined or Payload-specific
+    } else if (pt == 204) {  // Application defined (RFC 3550 6.7)
+      // An APP packet carries SSRC/CSRC at 4..7 and the 4-byte ASCII `name` at
+      // 8..11, so the 'CAST' media SSRC this parser keys feedback on is not
+      // there at all and the block is laid out differently. Applying the PSFB
+      // offsets below to it read the name field as a media SSRC and dropped the
+      // rest of the datagram; Cast feedback arrives as PT 206 (AFB, FMT 15), so
+      // APP packets are skipped like any other PT this parser does not use.
+    } else if (pt == 206) {  // Payload-specific feedback (RFC 4585)
       if (block_len >= 12) {
         out_feedback.receiver_ssrc = ReadUint32BE(&block[4]);
         out_feedback.sender_ssrc = ReadUint32BE(&block[8]);
 
-        if (count_or_subtype == 1 && pt == 206) {
+        if (count_or_subtype == 1) {
           // Picture Loss Indicator (PLI) - PT 206 (Payload-Specific Feedback),
-          // FMT 1 per RFC 4585. PT 204 is Application-Defined; the same FMT
-          // value there is NOT a PLI and must not trigger a keyframe.
+          // FMT 1 per RFC 4585.
           out_feedback.picture_loss_indicator = true;
           parsed_any = true;
         } else if (block_len >= 20) {
@@ -163,43 +181,16 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
               uint8_t bit_vector = block[loss_offset + 3];
 
               uint32_t full_fid = ExpandFrameId(fid_8, ref_fid);
-              out_feedback.nacks.push_back({full_fid, pid});
+              out_feedback.nacks.push_back({full_fid, pid, media_ssrc});
 
               // Check PID bit vector for subsequent missing packets
               for (int b = 0; b < 8; ++b) {
                 if ((bit_vector >> b) & 1) {
-                  out_feedback.nacks.push_back({full_fid, static_cast<uint16_t>(pid + b + 1)});
+                  out_feedback.nacks.push_back(
+                      {full_fid, static_cast<uint16_t>(pid + b + 1), media_ssrc});
                 }
               }
               loss_offset += 4;
-            }
-
-            // Check for CST2 ACK bitvector - ensure we have at least 6 bytes header
-            if (loss_offset + 6 <= block_len) {
-              uint32_t cst2_magic = ReadUint32BE(&block[loss_offset]);
-              if (cst2_magic == 0x43535432) {  // 'CST2'
-                uint8_t bvec_octets = block[loss_offset + 5];
-                // Spec range is 2..254 octets. Clamp to what this message
-                // actually carries so a large or truncated count cannot read
-                // out of bounds.
-                const size_t remaining = block_len - (loss_offset + 6);
-                const size_t max_octets = std::min<size_t>(remaining, 254);
-                if (static_cast<size_t>(bvec_octets) > max_octets) {
-                  bvec_octets = static_cast<uint8_t>(max_octets);
-                }
-                size_t ack_offset = loss_offset + 6;
-                for (int oct = 0;
-                     oct < bvec_octets && ack_offset + static_cast<size_t>(oct) < block_len;
-                     ++oct) {
-                  uint8_t byte_val = block[ack_offset + oct];
-                  for (int bit = 0; bit < 8; ++bit) {
-                    if ((byte_val >> bit) & 1) {
-                      uint32_t ack_fid = out_feedback.checkpoint_frame_id + 2 + (oct * 8) + bit;
-                      out_feedback.acked_frames.push_back(ack_fid);
-                    }
-                  }
-                }
-              }
             }
 
             parsed_any = true;

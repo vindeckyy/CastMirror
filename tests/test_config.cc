@@ -2,6 +2,7 @@
 #include "castcore/config.h"
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 using namespace castcore;
 
@@ -242,4 +243,94 @@ TEST(ConfigTest, PreferredVideoCodecAndCaseInsensitivePresetsRoundTrip) {
   EXPECT_FALSE(store.Load(temp_path));
 
   std::filesystem::remove(temp_path);
+}
+
+// The .bak is the recovery copy Load() falls back to when config.json is torn,
+// so refreshing it must not be the write that tears it: the old code copied
+// straight onto the backup path, which truncates it, and a crash during that
+// copy lost the last good file at exactly the moment it was needed. Same rule
+// as the main file - sibling, sync, rename.
+TEST(ConfigTest, SaveRefreshesBackupWithoutLeavingPartialFiles) {
+  ConfigGuard guard;
+  const std::string temp_path = "/tmp/castmirror_test_config_backup.json";
+  const std::string bak_path = temp_path + ".bak";
+  const std::string bak_tmp_path = bak_path + ".tmp";
+  for (const auto& p : {temp_path, bak_path, bak_tmp_path, temp_path + ".tmp"}) {
+    std::filesystem::remove(p);
+  }
+
+  auto& store = ConfigStore::Instance();
+  store.Mutable().last_device_name = "First";
+  ASSERT_TRUE(store.Save(temp_path));
+  store.Mutable().last_device_name = "Second";
+  ASSERT_TRUE(store.Save(temp_path));
+
+  // No half-written sibling survives a successful save either way.
+  EXPECT_FALSE(std::filesystem::exists(bak_tmp_path));
+  EXPECT_FALSE(std::filesystem::exists(temp_path + ".tmp"));
+
+  // The backup holds the previous save, complete enough to parse again.
+  std::ifstream bak(bak_path);
+  ASSERT_TRUE(bak.is_open());
+  std::stringstream bak_text;
+  bak_text << bak.rdbuf();
+  EXPECT_NE(bak_text.str().find("\"First\""), std::string::npos);
+
+  std::ifstream main_file(temp_path);
+  ASSERT_TRUE(main_file.is_open());
+  std::stringstream main_text;
+  main_text << main_file.rdbuf();
+  EXPECT_NE(main_text.str().find("\"Second\""), std::string::npos);
+
+  for (const auto& p : {temp_path, bak_path, bak_tmp_path}) {
+    std::filesystem::remove(p);
+  }
+}
+
+// StartCasting writes the session's options back into the config, so a preset
+// that derives its own playout delay must not overwrite a delay the user set.
+// Before this, one Game cast replaced a hand-set 260ms with 150ms, and the next
+// Balanced cast inherited the Game buffer.
+TEST(ConfigTest, PresetDerivedDelayIsNotPersistedOverTheUsersChoice) {
+  ConfigGuard guard;
+  auto& store = ConfigStore::Instance();
+  store.Mutable().target_delay_ms = 260;
+  store.Mutable().quality_preset = QualityPreset::kBalanced;
+
+  SessionOptions balanced = BuildSessionOptions(store.Get());
+  EXPECT_EQ(balanced.target_delay_ms, 260);
+  EXPECT_TRUE(ShouldPersistTargetDelayMs(balanced))
+      << "a delay taken from the config is the user's own value";
+
+  SessionOverrides game;
+  game.preset = QualityPreset::kGame;
+  SessionOptions game_opts = BuildSessionOptions(store.Get(), game);
+  EXPECT_EQ(game_opts.target_delay_ms, 150) << "Game must still run the short buffer";
+  EXPECT_FALSE(ShouldPersistTargetDelayMs(game_opts))
+      << "150 here is derived from the preset, not chosen";
+
+  SessionOverrides cinema;
+  cinema.preset = QualityPreset::kCinema;
+  SessionOptions cinema_opts = BuildSessionOptions(store.Get(), cinema);
+  EXPECT_EQ(cinema_opts.target_delay_ms, 400);
+  EXPECT_FALSE(ShouldPersistTargetDelayMs(cinema_opts));
+
+  // An explicit --delay wins over the preset, and is a real choice, so it is
+  // persisted.
+  SessionOverrides explicit_delay;
+  explicit_delay.preset = QualityPreset::kGame;
+  explicit_delay.target_delay_ms = 320;
+  SessionOptions explicit_opts = BuildSessionOptions(store.Get(), explicit_delay);
+  EXPECT_EQ(explicit_opts.target_delay_ms, 320);
+  EXPECT_TRUE(ShouldPersistTargetDelayMs(explicit_opts));
+
+  // End to end on the persistence rule: a Game cast leaves 260 alone.
+  if (ShouldPersistTargetDelayMs(game_opts)) store.Mutable().target_delay_ms = game_opts.target_delay_ms;
+  EXPECT_EQ(store.Get().target_delay_ms, 260);
+  // A Balanced cast with the config's own value is a no-op too.
+  if (ShouldPersistTargetDelayMs(balanced)) store.Mutable().target_delay_ms = balanced.target_delay_ms;
+  EXPECT_EQ(store.Get().target_delay_ms, 260);
+  // A hand-set 320 does move it.
+  if (ShouldPersistTargetDelayMs(explicit_opts)) store.Mutable().target_delay_ms = explicit_opts.target_delay_ms;
+  EXPECT_EQ(store.Get().target_delay_ms, 320);
 }

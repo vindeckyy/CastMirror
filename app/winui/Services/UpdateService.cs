@@ -20,11 +20,17 @@ namespace CastMirror.Services
         public static Version Current =>
             typeof(UpdateService).Assembly.GetName().Version ?? new Version(1, 0, 5);
 
-        /// <summary>Parses "v1.2.3" or "1.2.3"; null for anything else.</summary>
+        /// <summary>Parses "v1.2.3", "1.2.3" or "windows-v1.2.3"; null for anything else.</summary>
         public static Version? ParseTag(string? tag)
         {
             if (string.IsNullOrWhiteSpace(tag)) return null;
-            string text = tag.Trim().TrimStart('v', 'V');
+            string text = tag.Trim();
+            if (text.StartsWith("windows-", StringComparison.OrdinalIgnoreCase) ||
+                text.StartsWith("linux-", StringComparison.OrdinalIgnoreCase))
+            {
+                text = text[text.IndexOf('-') + 1..];
+            }
+            text = text.TrimStart('v', 'V');
             int dash = text.IndexOfAny(new[] { '-', '+' });
             if (dash >= 0) text = text[..dash];
             return Version.TryParse(text, out Version? version) ? version : null;

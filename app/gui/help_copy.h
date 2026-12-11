@@ -20,17 +20,14 @@ inline constexpr const char* kAboutLicense =
     N_("Source Apache-2.0. The official .deb is GPL because it links distro libx264. See NOTICE.");
 
 // Cast Tab - Sections
-inline constexpr const char* kSectionTelevision = N_("Where to cast");
 inline constexpr const char* kSectionTelevisionHelp =
     N_("Choose the Google Cast, Android TV, or Nest display on your LAN.");
-inline constexpr const char* kSectionDisplay = N_("What to share");
 inline constexpr const char* kSectionDisplayHelp =
     N_("CastMirror sends the selected screen or window, cropped to its XRandR / portal rectangle — "
        "not a browser tab.");
 inline constexpr const char* kWaylandPortalNote =
     N_("On Wayland, clicking Cast will open the desktop portal so you can pick a screen or window. "
        "CastMirror then matches that size before talking to the TV.");
-inline constexpr const char* kSectionQuality = N_("Picture quality");
 inline constexpr const char* kSectionQualityHelp =
     N_("Pick how sharp and fluid the picture should be. You can customize the bitrate cap in "
        "Settings.");

@@ -38,6 +38,7 @@ set(TEST_SOURCES
     test_audio_sessions.cc
     test_window_capture.cc
     test_audio_capture.cc
+    test_audio_rate_tracker.cc
     test_wgc_window_source.cc
 )
 

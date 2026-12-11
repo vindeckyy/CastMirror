@@ -36,6 +36,21 @@ constexpr int kDontWait = 0;
 constexpr int kDontWait = MSG_DONTWAIT;
 #endif
 
+// RFC 3550 6.4.1 defines the Sender Report octet count as payload octets only,
+// excluding headers and padding. Every Cast packet carries the 19-byte base
+// header, and the first packet of a frame adds a 4-byte adaptive-latency
+// extension when its EXT bit is set (see RtpPacketizer).
+constexpr size_t kCastBaseHeaderSize = 19;
+constexpr size_t kAdaptiveLatencyExtensionSize = 4;
+
+uint32_t PayloadOctetCount(const std::vector<uint8_t>& packet) {
+  size_t header_size = kCastBaseHeaderSize;
+  if (packet.size() > 12 && (packet[12] & 0x01) != 0) {
+    header_size += kAdaptiveLatencyExtensionSize;
+  }
+  return packet.size() > header_size ? static_cast<uint32_t>(packet.size() - header_size) : 0;
+}
+
 }  // namespace
 
 CastTransport::CastTransport() = default;
@@ -48,9 +63,12 @@ bool CastTransport::Start(const std::string& receiver_ip, uint16_t receiver_udp_
   Stop();
 
   receiver_ip_ = receiver_ip;
-  receiver_port_ = receiver_udp_port;
   session_start_time_ = std::chrono::steady_clock::now();
   last_drop_warn_ = {};
+  // Every session-scoped field is cleared here, including the keyframe limiter:
+  // restarting within a second of the previous session's last keyframe request
+  // used to swallow the new session's first NACK-driven request.
+  last_keyframe_request_ = {};
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     fps_sample_time_ = session_start_time_;
@@ -61,10 +79,8 @@ bool CastTransport::Start(const std::string& receiver_ip, uint16_t receiver_udp_
     total_nacks_received_ = 0;
     total_pli_received_ = 0;
     last_rtt_ms_ = 0.0;
-    last_jitter_ms_ = 0.0;
     last_loss_fraction_ = 0.0;
     ewma_rtt_ms_ = 0.0;
-    ewma_jitter_ms_ = 0.0;
     ewma_initialized_ = false;
   }
   // Phase 2: reset pacing token bucket and drop log state
@@ -74,6 +90,10 @@ bool CastTransport::Start(const std::string& receiver_ip, uint16_t receiver_udp_
     pacing_last_refill_ = std::chrono::steady_clock::now();
     last_udp_drop_log_ = {};
     udp_drops_since_log_ = 0;
+  }
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    video_ssrc_ = 0;
   }
 
   LOG_INFO << "Starting Cast Media Transport to UDP " << receiver_ip << ":" << receiver_udp_port
@@ -132,12 +152,17 @@ bool CastTransport::Start(const std::string& receiver_ip, uint16_t receiver_udp_
   // Best-effort by design: the kernel doubles SO_SNDBUF/SO_RCVBUF, may clamp or
   // ignore the TOS, and a LAN without QoS simply drops the marking. A failure
   // here must never prevent a session, so it is not treated as an error.
-  int dscp_af41 = 0x28;  // AF41 = DSCP 34, shifted left 2 into the TOS byte
+  //
+  // IP_TOS takes the whole TOS/DS octet, not the 6-bit codepoint, so AF41
+  // (DSCP 34) is written shifted left by 2: 0x88. The previous 0x28 decoded to
+  // DSCP 10 = AF11, the lowest assured-forwarding class, which pushed the
+  // media to a background queue instead of the video one.
+  int dscp_af41_tos = 34 << 2;  // AF41 = DSCP 34 in the TOS byte
   if (setsockopt(socket_fd_,
                  IPPROTO_IP,
                  IP_TOS,
-                 reinterpret_cast<const char*>(&dscp_af41),
-                 sizeof(dscp_af41)) != 0) {
+                 reinterpret_cast<const char*>(&dscp_af41_tos),
+                 sizeof(dscp_af41_tos)) != 0) {
     LOG_DEBUG << "Could not set IP_TOS (AF41) on the media socket; "
                  "packets will use the default queue: "
               << SocketErrorString();
@@ -162,12 +187,18 @@ void CastTransport::Stop() {
   if (!running_.exchange(false)) return;
 
   LOG_INFO << "Stopping Cast Media Transport...";
-  if (socket_fd_ >= 0) {
+  {
+    // Read the fd under send_mutex_, the lock that guards it against
+    // SendPackets and RetransmitPacket; shutdown() itself only needs to
+    // release a sender that is blocked on a full socket buffer.
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    if (socket_fd_ >= 0) {
 #if defined(_WIN32)
-    shutdown(socket_fd_, SD_BOTH);
+      shutdown(socket_fd_, SD_BOTH);
 #else
-    shutdown(socket_fd_, SHUT_RDWR);
+      shutdown(socket_fd_, SHUT_RDWR);
 #endif
+    }
   }
 
   // Join before closing: the receive thread reads socket_fd_, and closing first
@@ -192,18 +223,13 @@ void CastTransport::Stop() {
     packet_cache_.clear();
     last_sent_frame_id_.clear();
     last_retransmit_time_.clear();
+    video_ssrc_ = 0;
   }
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     ewma_initialized_ = false;
     ewma_rtt_ms_ = 0.0;
-    ewma_jitter_ms_ = 0.0;
-    last_jitter_ms_ = 0.0;
   }
-}
-
-bool CastTransport::IsRunning() const {
-  return running_.load();
 }
 
 void CastTransport::SetPliCallback(PliCallback callback) {
@@ -217,7 +243,10 @@ void CastTransport::SetFeedbackCallback(FeedbackCallback callback) {
 }
 
 bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
-  if (!running_.load() || socket_fd_ < 0 || packets.empty()) return false;
+  // running_ is the only gate that can be read without send_mutex_; the socket
+  // descriptor is checked under the lock at every use (Stop() writes it there),
+  // so it must not be read here.
+  if (!running_.load() || packets.empty()) return false;
 
   uint32_t current_fid = packets[0].frame_id;
 
@@ -239,6 +268,9 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
   {
     std::lock_guard<std::mutex> clock(cache_mutex_);
     last_sent_frame_id_[ssrc] = current_fid;
+    if (is_video_frame && ssrc != 0) {
+      video_ssrc_ = ssrc;
+    }
     auto& frame_cache = packet_cache_[ssrc];
     for (const auto& pkt : packets) {
       frame_cache[current_fid][pkt.packet_id] = pkt;
@@ -258,7 +290,11 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
     }
   }
 
-  uint32_t octets_this_frame = 0;
+  // wire_bytes_this_frame is what actually crossed the socket (the breadcrumb's
+  // udp_bytes); payload_octets_this_frame is the RFC 3550 payload count the
+  // Sender Report carries.
+  uint32_t wire_bytes_this_frame = 0;
+  uint32_t payload_octets_this_frame = 0;
   uint32_t packets_sent_ok = 0;
 
   for (const auto& pkt : packets) {
@@ -299,7 +335,8 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
       if (!SendDatagram(pkt.data.data(), pkt.data.size())) {
         continue;
       }
-      octets_this_frame += static_cast<uint32_t>(pkt.data.size());
+      wire_bytes_this_frame += static_cast<uint32_t>(pkt.data.size());
+      payload_octets_this_frame += PayloadOctetCount(pkt.data);
       packets_sent_ok++;
     }
   }
@@ -309,8 +346,12 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
     const int rtp_timebase = is_video_frame ? 90000 : 48000;
     std::lock_guard<std::mutex> lock(send_mutex_);
     if (running_.load() && socket_fd_ >= 0) {
-      MaybeSendSenderReport(
-          ssrc, rtp_ts, packets[0].capture_time, rtp_timebase, packets_sent_ok, octets_this_frame);
+      MaybeSendSenderReport(ssrc,
+                            rtp_ts,
+                            packets[0].capture_time,
+                            rtp_timebase,
+                            packets_sent_ok,
+                            payload_octets_this_frame);
     }
   }
 
@@ -325,7 +366,7 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
   // Structured diagnostics: per-frame breadcrumb for udp stage
   // Only emit for video frames to avoid spamming audio (48kHz)
   if (is_video_frame && Logger::Instance().IsVerboseJsonEnabled()) {
-    uint32_t udp_bytes = octets_this_frame;
+    uint32_t udp_bytes = wire_bytes_this_frame;
     double rtt_ms = 0.0;
     uint32_t nack_cnt = 0;
     {
@@ -472,16 +513,12 @@ bool CastTransport::SendDatagram(const uint8_t* data, size_t length) {
 }
 
 void CastTransport::UpdateEwmaRtt(double sample_ms) {
-  // EWMA rtt 0.8/0.2 jitter 0.9/0.1
+  // EWMA rtt 0.8/0.2
   if (!ewma_initialized_) {
     ewma_rtt_ms_ = sample_ms;
-    ewma_jitter_ms_ = 0.0;
     ewma_initialized_ = true;
   } else {
-    double prev = ewma_rtt_ms_;
-    ewma_rtt_ms_ = kRttEwmaKeep * prev + kRttEwmaAlpha * sample_ms;
-    double diff = std::abs(sample_ms - prev);
-    ewma_jitter_ms_ = kJitterEwmaKeep * ewma_jitter_ms_ + kJitterEwmaAlpha * diff;
+    ewma_rtt_ms_ = kRttEwmaKeep * ewma_rtt_ms_ + kRttEwmaAlpha * sample_ms;
   }
 }
 
@@ -507,15 +544,19 @@ bool CastTransport::ConsumePacingTokens(size_t packet_count) {
 
 void CastTransport::RetransmitPacket(uint32_t ssrc, uint32_t frame_id, uint16_t packet_id) {
   std::vector<RtpPacket> to_send;
+  bool frame_found = false;
+  bool video_ssrc = false;
   const auto now = std::chrono::steady_clock::now();
   constexpr auto kDuplicateNackWindow =
       std::chrono::milliseconds(CastTransport::kRetransmitSuppressMs);
   {
     std::lock_guard<std::mutex> clock(cache_mutex_);
+    video_ssrc = (video_ssrc_ != 0 && ssrc == video_ssrc_);
     auto sit = packet_cache_.find(ssrc);
     if (sit != packet_cache_.end()) {
       auto fit = sit->second.find(frame_id);
       if (fit != sit->second.end()) {
+        frame_found = true;
         auto add_if_due = [&](const RtpPacket& packet) {
           auto& last = last_retransmit_time_[ssrc][frame_id][packet.packet_id];
           if (last.time_since_epoch().count() != 0 && now - last < kDuplicateNackWindow) {
@@ -546,6 +587,27 @@ void CastTransport::RetransmitPacket(uint32_t ssrc, uint32_t frame_id, uint16_t 
         SendDatagram(pkt.data.data(), pkt.data.size());
       }
     }
+  }
+  if (!frame_found && video_ssrc) {
+    RequestKeyframe("NACK for a frame outside the retransmit cache");
+  }
+}
+
+void CastTransport::RequestKeyframe(const char* reason, int suppress_ms) {
+  const auto now = std::chrono::steady_clock::now();
+  if (last_keyframe_request_.time_since_epoch().count() != 0 &&
+      now - last_keyframe_request_ < std::chrono::milliseconds(suppress_ms)) {
+    return;
+  }
+  last_keyframe_request_ = now;
+  PliCallback cb;
+  {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    cb = pli_callback_;
+  }
+  if (cb) {
+    LOG_INFO << "Requesting keyframe: " << reason;
+    cb();
   }
 }
 
@@ -600,6 +662,18 @@ void CastTransport::ReceiveLoop() {
       continue;
     }
     if (!(pfd.revents & POLLIN)) {
+      // A queued socket error (ICMP unreachable) keeps poll() returning
+      // POLLERR immediately until a read consumes sk_err. Drain it, then wait
+      // instead of re-polling in a spin.
+      if (pfd.revents & POLLERR) {
+        recvfrom(socket_fd_,
+                 reinterpret_cast<char*>(buffer),
+                 sizeof(buffer),
+                 0,
+                 nullptr,
+                 nullptr);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
     }
 
@@ -647,7 +721,6 @@ void CastTransport::ReceiveLoop() {
         if (feedback.has_rtt) {
           UpdateEwmaRtt(feedback.rtt_ms);
           last_rtt_ms_ = ewma_rtt_ms_;
-          last_jitter_ms_ = ewma_jitter_ms_;
         }
         total_nacks_received_ += static_cast<uint32_t>(feedback.nacks.size());
         if (feedback.picture_loss_indicator) {
@@ -689,21 +762,40 @@ void CastTransport::ReceiveLoop() {
 
       // Handle retransmission requests (NACKs)
       for (const auto& nack : feedback.nacks) {
-        RetransmitPacket(feedback.sender_ssrc, nack.frame_id, nack.packet_id);
+        RetransmitPacket(nack.ssrc, nack.frame_id, nack.packet_id);
+      }
+      // A burst this large means the receiver is missing dependencies, not
+      // just a stray packet. Relying on PLI is not enough: some receivers
+      // keep NACKing silently and never ask for an IDR. Count only the video
+      // stream: audio NACKs (10 ms Opus frames, 2 packets each) repair nothing
+      // by forcing an IDR and would add a video spike to an already lossy
+      // link.
+      size_t video_nacks = 0;
+      {
+        std::lock_guard<std::mutex> clock(cache_mutex_);
+        if (video_ssrc_ != 0) {
+          video_nacks = static_cast<size_t>(std::count_if(
+              feedback.nacks.begin(), feedback.nacks.end(),
+              [this](const PacketNack& nack) { return nack.ssrc == video_ssrc_; }));
+        }
+      }
+      if (video_nacks >= 16) {
+        RequestKeyframe("receiver NACK burst");
       }
 
-      PliCallback pli_cb;
       FeedbackCallback fb_cb;
       {
         std::lock_guard<std::mutex> lock(callback_mutex_);
-        pli_cb = pli_callback_;
         fb_cb = feedback_callback_;
       }
 
-      // Picture Loss Indicator: request new keyframe
-      if (feedback.picture_loss_indicator && pli_cb) {
-        LOG_INFO << "Received RTCP Picture Loss Indicator (PLI) -> requesting keyframe";
-        pli_cb();
+      // Picture Loss Indicator: request new keyframe. This has to go through
+      // the limiter too — a receiver that PLIs on every decode failure under
+      // congestion used to get one IDR per PLI, and an IDR is many times a
+      // P-frame, which is the loss -> IDR spike -> more loss loop the limiter
+      // exists to prevent. The window is short so recovery latency stays low.
+      if (feedback.picture_loss_indicator) {
+        RequestKeyframe("receiver PLI", kPliKeyframeSuppressMs);
       }
 
       if (fb_cb) {

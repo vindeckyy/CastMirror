@@ -45,17 +45,29 @@ class Logger {
 
   void Log(LogLevel level, const char* file, int line, const std::string& message);
 
+  // Cheap pre-check used by the LOG_* macros: true when a record at `level`
+  // could reach any sink, so a line that every sink filters out is never
+  // formatted. Safe to call from any thread.
+  static bool ShouldLog(LogLevel level);
+
  private:
   Logger();
   ~Logger();
 
   std::atomic<LogLevel> min_level_{LogLevel::kInfo};
+  // Guards callback_ only: no stream I/O happens while this is held.
   mutable std::mutex mutex_;
+  // Guards the sinks, their paths and the rotation counters. Held only for the
+  // stream insertions, never for formatting or redaction.
+  mutable std::mutex sink_mutex_;
   std::ofstream file_stream_;
   std::ofstream session_stream_;
   std::string main_log_path_;
   LogCallback callback_;
   uint32_t log_write_count_ = 0;
+  // Mirror of the sink-open state for the lock-free path in ShouldLog()/Log().
+  std::atomic<bool> file_logging_{false};
+  std::atomic<bool> session_logging_{false};
 
   // JSON sidecar
   std::ofstream json_stream_;
@@ -91,10 +103,24 @@ class LogMessage {
 
 }  // namespace castcore
 
-#define LOG_DEBUG castcore::LogMessage(castcore::LogLevel::kDebug, __FILE__, __LINE__)
-#define LOG_INFO castcore::LogMessage(castcore::LogLevel::kInfo, __FILE__, __LINE__)
-#define LOG_WARN castcore::LogMessage(castcore::LogLevel::kWarn, __FILE__, __LINE__)
-#define LOG_ERROR castcore::LogMessage(castcore::LogLevel::kError, __FILE__, __LINE__)
-#define LOG_FATAL castcore::LogMessage(castcore::LogLevel::kFatal, __FILE__, __LINE__)
+// Each macro asks ShouldLog() first, so a filtered line costs one atomic load
+// instead of an ostringstream plus a lock. The empty `{}` keeps a caller's
+// trailing `else` bound to its own `if`.
+#define LOG_DEBUG                                                              \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kDebug)) {              \
+  } else                                                                       \
+    castcore::LogMessage(castcore::LogLevel::kDebug, __FILE__, __LINE__)
+#define LOG_INFO                                                               \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kInfo)) {               \
+  } else                                                                       \
+    castcore::LogMessage(castcore::LogLevel::kInfo, __FILE__, __LINE__)
+#define LOG_WARN                                                               \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kWarn)) {               \
+  } else                                                                       \
+    castcore::LogMessage(castcore::LogLevel::kWarn, __FILE__, __LINE__)
+#define LOG_ERROR                                                              \
+  if (!castcore::Logger::ShouldLog(castcore::LogLevel::kError)) {              \
+  } else                                                                       \
+    castcore::LogMessage(castcore::LogLevel::kError, __FILE__, __LINE__)
 
 #endif  // CASTCORE_LOGGER_H_

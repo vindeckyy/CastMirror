@@ -13,8 +13,8 @@
 
 namespace castcore {
 
-// The content instant of one captured window frame, given the QPC ticks the
-// frame reported (0 when it reported none).
+// The content instant of one captured window frame, given the frame's
+// SystemRelativeTime in 100-ns ticks (0 when it reported none).
 //
 // A frame that reports an instant updates the carried value. A frame that does
 // not repeats the window's previous content, so the carried instant is reused:
@@ -24,7 +24,7 @@ namespace castcore {
 //
 // Kept free of COM and of the capture pool so the rule can be tested directly.
 std::chrono::steady_clock::time_point ResolveContentInstant(
-    int64_t system_relative_ticks, std::chrono::steady_clock::time_point* prev, bool* have_prev);
+    int64_t system_relative_100ns, std::chrono::steady_clock::time_point* prev, bool* have_prev);
 
 // Captures one window through Windows.Graphics.Capture (Windows 10 version 1903+).
 // Unlike cropping the desktop image, this delivers the window's own composed
@@ -41,10 +41,21 @@ class WgcWindowSource {
   WgcWindowSource(const WgcWindowSource&) = delete;
   WgcWindowSource& operator=(const WgcWindowSource&) = delete;
 
+  // What one TryGetFrame() call found. The outcomes are not interchangeable:
+  // kNoFrame is the normal "the window has not changed" case, where re-sending
+  // the last frame is correct, while kFailed means the capture itself is gone
+  // (pool or session closed, device removed/reset, texture no longer usable) and
+  // will not deliver another frame, so the caller must report the source as lost
+  // instead of keeping a frozen picture on screen.
+  enum class FrameResult {
+    kNoFrame,  // nothing new has arrived
+    kFrame,  // `out` holds the newest frame
+    kFailed,  // the capture is dead; polling again cannot help
+  };
+
   // The newest frame delivered since the last call, as tightly packed BGRA with an
-  // even width and height. Returns false when nothing new has arrived. Follows the
-  // window when it is resized.
-  bool TryGetFrame(CapturedVideoFrame* out);
+  // even width and height. Follows the window when it is resized.
+  FrameResult TryGetFrame(CapturedVideoFrame* out);
 
  private:
   struct Impl;

@@ -207,28 +207,24 @@ namespace CastMirror.Services
             lock (_startLock)
             {
                 if (_disposed) return false;
-                if (_thread != null)
+                if (_thread == null)
                 {
-                    // Already starting or started: wait on the same signal the
-                    // original Start() waits on, so the caller still gets a
-                    // truthful answer.
-                    try { _ready.Wait(TimeSpan.FromSeconds(5)); }
-                    catch (ObjectDisposedException) { return false; }
-                    return _iconAdded;
+                    _thread = new Thread(MessageLoop)
+                    {
+                        IsBackground = true,
+                        Name = "CastMirrorTray"
+                    };
+                    _thread.SetApartmentState(ApartmentState.STA);
+                    _thread.Start();
                 }
-                _thread = new Thread(MessageLoop)
-                {
-                    IsBackground = true,
-                    Name = "CastMirrorTray"
-                };
-                _thread.SetApartmentState(ApartmentState.STA);
-                _thread.Start();
             }
             // Waited outside the lock: MessageLoop never takes it, and holding
-            // it for the whole wait would block a concurrent Start() that is
-            // only trying to observe the outcome. A teardown between the two
-            // sections disposes _ready, so the flag is rechecked before waiting
-            // on it — a disposed ManualResetEventSlim would throw.
+            // it for the whole wait would block a concurrent Start() or a
+            // Dispose() that is only trying to observe the outcome. A teardown
+            // between the two sections disposes _ready, so the flag is
+            // rechecked before waiting on it — a disposed ManualResetEventSlim
+            // would throw. Both paths wait on the same signal _iconAdded is set
+            // behind, so a repeat call still returns a truthful answer.
             if (_disposed) return false;
             try { _ready.Wait(TimeSpan.FromSeconds(5)); }
             catch (ObjectDisposedException) { return false; }

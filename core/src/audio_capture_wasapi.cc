@@ -52,6 +52,7 @@ constexpr const wchar_t* kVirtualProcessLoopbackDevice = L"VAD\\Process_Loopback
 class ActivationHandler : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
  public:
   explicit ActivationHandler(HANDLE done) : done_(done) {}
+  ~ActivationHandler() { CloseHandle(done_); }
   ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
   ULONG STDMETHODCALLTYPE Release() override {
     const ULONG n = --refs_;
@@ -145,6 +146,12 @@ bool WasapiAudioCapture::Start(int sample_rate, int channels) {
   Stop();
   output_rate_ = sample_rate > 0 ? std::max(sample_rate, 100) : 48000;
   output_channels_ = channels > 0 ? channels : 2;
+  // The converters always produce interleaved L/R pairs; any other count would
+  // consume two source values per output value and speed the audio up.
+  if (output_channels_ != 2) {
+    LOG_ERROR << "WASAPI capture supports stereo output only";
+    return false;
+  }
 
 #if !defined(_WIN32)
   LOG_ERROR << "WasapiAudioCapture is only available on Windows";
@@ -219,28 +226,36 @@ bool WasapiAudioCapture::InitProcessLoopback() {
     return false;
   }
 
-  AudioClientActivationParams params{};
-  params.activation_type = kActivationProcessLoopback;
-  params.process_loopback.target_process_id = target_pid_;
-  params.process_loopback.mode = kIncludeTargetProcessTree;
+  // Heap-owned because activation can still be in flight when the wait below
+  // times out; Windows may read this blob after InitProcessLoopback returns.
+  auto params = std::make_unique<AudioClientActivationParams>();
+  params->activation_type = kActivationProcessLoopback;
+  params->process_loopback.target_process_id = target_pid_;
+  params->process_loopback.mode = kIncludeTargetProcessTree;
   PROPVARIANT variant{};
   variant.vt = VT_BLOB;
-  variant.blob.cbSize = sizeof(params);
-  variant.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+  variant.blob.cbSize = sizeof(*params);
+  variant.blob.pBlobData = reinterpret_cast<BYTE*>(params.get());
 
   HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!done) return false;
+  // The handler owns the event, and Windows holds its own reference until
+  // ActivateCompleted runs, so dropping ours cannot close an event the API
+  // still intends to signal.
   Microsoft::WRL::ComPtr<IActivateAudioInterfaceCompletionHandler> handler;
   handler.Attach(new ActivationHandler(done));
   Microsoft::WRL::ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
   HRESULT hr = activate(
       kVirtualProcessLoopbackDevice, __uuidof(IAudioClient), &variant, handler.Get(), &operation);
-  if (FAILED(hr) || WaitForSingleObject(done, 5000) != WAIT_OBJECT_0) {
+  if (FAILED(hr)) {
     LOG_ERROR << "WASAPI: process loopback activation failed: hr=0x" << std::hex << hr << std::dec;
-    CloseHandle(done);
     return false;
   }
-  CloseHandle(done);
+  if (WaitForSingleObject(done, 5000) != WAIT_OBJECT_0) {
+    LOG_ERROR << "WASAPI: process loopback activation timed out";
+    params.release();  // Deliberate: the in-flight activation still owns the blob.
+    return false;
+  }
 
   HRESULT activate_hr = E_FAIL;
   Microsoft::WRL::ComPtr<IUnknown> unknown;
@@ -517,8 +532,18 @@ void WasapiAudioCapture::ConvertAndEmit(const BYTE* data, UINT32 frames, bool si
                                         std::chrono::steady_clock::time_point buffer_ts) {
   if (frames == 0) return;
   buffers_window_++;
+  const double buffer_age_ms =
+      std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
+          std::chrono::steady_clock::now() - buffer_ts)
+          .count();
   if (silent) {
-    // Produce the equivalent output-frame count of silence.
+    // Produce the equivalent output-frame count of silence. Report the level
+    // too: an endpoint whose sessions are all playing silence (muted app,
+    // paused player) keeps delivering packets the loop never sees as data, and
+    // that is exactly the case this diagnostic exists for — otherwise the
+    // window is never logged and "no audio on the TV" cannot be told from "no
+    // audio at the source".
+    TrackLevel(0.0f, buffer_age_ms);
     carry_ = ResamplerCarry{};
     int out_frames =
         static_cast<int>((static_cast<double>(frames) * output_rate_) / src_rate_ + 0.5);
@@ -532,15 +557,11 @@ void WasapiAudioCapture::ConvertAndEmit(const BYTE* data, UINT32 frames, bool si
     pending_start_ts_ = buffer_ts;
     pending_has_start_ = true;
   }
-  const double buffer_age_ms =
-      std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
-          std::chrono::steady_clock::now() - buffer_ts)
-          .count();
 
-  // Fold one source frame down to stereo. Mono is duplicated; 5.1/7.1 use the
-  // usual ITU-style fold-down (centre and surrounds at -3 dB, LFE dropped) with
-  // headroom so a loud film mix does not clip. Channel order is the standard
-  // WAVEFORMATEXTENSIBLE one: FL FR FC LFE BL BR SL SR.
+  // Fold one source frame down to stereo. Mono is duplicated; 5.0/5.1/7.1 use
+  // the usual ITU-style fold-down (centre and surrounds at -3 dB, LFE dropped)
+  // with headroom so a loud film mix does not clip. Channel order is the
+  // standard WAVEFORMATEXTENSIBLE one: FL FR FC LFE BL BR SL SR.
   auto lr_at = [&](UINT32 frame, float& l, float& r) {
     const size_t base = static_cast<size_t>(frame) * src_channels_;
     auto s = [&](int ch) { return ReadSample(data, base + static_cast<size_t>(ch)); };
@@ -564,7 +585,11 @@ void WasapiAudioCapture::ConvertAndEmit(const BYTE* data, UINT32 frames, bool si
           l += c;
           r += c;
         }
-        if (src_channels_ >= 6) {
+        if (src_channels_ == 5) {
+          // 5.0 has no LFE: FL FR FC BL BR.
+          l += kMinus3dB * s(3);
+          r += kMinus3dB * s(4);
+        } else if (src_channels_ >= 6) {
           l += kMinus3dB * s(4);
           r += kMinus3dB * s(5);
         }
@@ -780,7 +805,17 @@ void WasapiAudioCapture::CaptureThreadMain() {
           device_changed_ = true;
           break;
         }
-        if (FAILED(hr)) break;
+        if (FAILED(hr)) {
+          // Breaking the inner loop alone left the outer wait running against a
+          // client that will not deliver packets again, so the idle path filled
+          // the stream with silence forever while IsCapturing() stayed true.
+          // Escalate to a re-open; if that fails too, the capture loop exits and
+          // the session sees capture stopped instead of endless silent audio.
+          LOG_WARN << "WASAPI: GetBuffer failed: hr=0x" << std::hex << hr << std::dec
+                   << "; re-opening loopback capture";
+          device_changed_ = true;
+          break;
+        }
         // TIMESTAMP_ERROR means qpc_position cannot be trusted (glitch or
         // resync); projecting the RTP timeline from it would be wrong, so fall
         // back to "now" like the cursor-only video path does.
@@ -823,7 +858,12 @@ void WasapiAudioCapture::CaptureThreadMain() {
           device_changed_ = true;
           break;
         }
-        if (FAILED(next_hr)) break;
+        if (FAILED(next_hr)) {
+          LOG_WARN << "WASAPI: GetNextPacketSize failed: hr=0x" << std::hex << next_hr << std::dec
+                   << "; re-opening loopback capture";
+          device_changed_ = true;
+          break;
+        }
       }
     }
   }

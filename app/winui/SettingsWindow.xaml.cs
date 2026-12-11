@@ -85,7 +85,7 @@ namespace CastMirror
                 _loading = true;
                 try
                 {
-                    AudioSwitch.IsOn = _viewModel.Settings.AudioEnabled;
+                    AudioSwitch.IsOn = _viewModel.AudioEnabled;
                 }
                 finally
                 {
@@ -132,7 +132,7 @@ namespace CastMirror
 
                 SteadySwitch.IsOn = !settings.AdaptiveResolutionEnabled;
                 SoftwareEncodeSwitch.IsOn = settings.ForceSoftwareEncode;
-                AudioSwitch.IsOn = settings.AudioEnabled;
+                AudioSwitch.IsOn = _viewModel.AudioEnabled;
 
                 int audioIndex = Array.IndexOf(AudioQualityOptions, settings.AudioBitrateBps);
                 if (audioIndex < 0)
@@ -222,9 +222,9 @@ namespace CastMirror
             DelayValueText.Text = $"{DelaySlider.Value:F0} ms";
         }
 
-        private void ShowError(string message)
+        private void ShowError(string message, string prefix = "Could not save settings: ")
         {
-            SaveErrorText.Text = $"Could not save settings: {message}";
+            SaveErrorText.Text = $"{prefix}{message}";
             SaveErrorText.Visibility = Visibility.Visible;
         }
 
@@ -430,7 +430,7 @@ namespace CastMirror
             var taken = _applyHotkeys();
             if (taken.Count > 0)
             {
-                ShowError($"{string.Join(", ", taken)} is already used by another app. The other shortcuts still work.");
+                ShowError($"{string.Join(", ", taken)} is already used by another app. The other shortcuts still work.", prefix: "");
                 return;
             }
             ClearError();
@@ -441,7 +441,7 @@ namespace CastMirror
             if (_loading) return;
             if (!AutostartService.Set(AutostartSwitch.IsOn))
             {
-                ShowError("Windows would not let CastMirror change its sign-in entry.");
+                ShowError("Windows would not let CastMirror change its sign-in entry.", prefix: "");
                 _loading = true;
                 AutostartSwitch.IsOn = AutostartService.IsEnabled;
                 _loading = false;
@@ -537,16 +537,9 @@ namespace CastMirror
             }
             catch (Exception ex)
             {
-                ShowError(ex.Message);
+                ShowError(ex.Message, prefix: "");
                 MainViewModel.LogError(ex);
             }
-        }
-
-        /// <summary>Re-reads the engine configuration (e.g. after an external edit).</summary>
-        public void Reload()
-        {
-            _viewModel.ReloadSettings();
-            LoadFromSettings();
         }
     }
 }

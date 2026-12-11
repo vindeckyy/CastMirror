@@ -1,15 +1,62 @@
 #include "castcore/config.h"
 #include <mutex>
+#include "castcore/adaptive_controller.h"
 #include "castcore/logger.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <filesystem>
 #include <cstdlib>
 #include <limits>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace castcore {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+// flush(path) hands the bytes to the page cache only; without these the rename
+// recorded in Save() can reach the disk before the data blocks do, which leaves
+// a zero-length or truncated config.json after a power loss. Best effort: a
+// filesystem that refuses fsync (some network mounts return EINVAL) must not
+// turn an otherwise successful save into a failure.
+void SyncFileToDisk(const std::string& path) {
+#if defined(_WIN32)
+  const int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
+  if (fd >= 0) {
+    ::_commit(fd);
+    ::_close(fd);
+  }
+#else
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd >= 0) {
+    ::fsync(fd);
+    ::close(fd);
+  }
+#endif
+}
+
+void SyncParentDirToDisk(const std::string& path) {
+#if !defined(_WIN32) && defined(O_DIRECTORY)
+  fs::path dir = fs::path(path).parent_path();
+  if (dir.empty()) dir = ".";
+  const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (fd >= 0) {
+    ::fsync(fd);
+    ::close(fd);
+  }
+#else
+  (void)path;
+#endif
+}
+
+}  // namespace
 
 ConfigStore& ConfigStore::Instance() {
   static ConfigStore instance;
@@ -63,6 +110,17 @@ void ConfigReadInt(const nlohmann::json& j, const char* key, int* out) {
     LOG_WARN << "Ignoring config key '" << key << "': expected an integer";
     return;
   }
+  if (value.is_number_unsigned()) {
+    // get<int64_t>() on a number_unsigned is a plain static_cast, so 2^64-1
+    // would arrive here as -1 and pass the range check below.
+    const uint64_t raw_u = value.get<uint64_t>();
+    if (raw_u > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+      LOG_WARN << "Ignoring config key '" << key << "': " << raw_u << " does not fit in an int";
+      return;
+    }
+    *out = static_cast<int>(raw_u);
+    return;
+  }
   const int64_t raw = value.get<int64_t>();
   if (raw < std::numeric_limits<int>::min() || raw > std::numeric_limits<int>::max()) {
     LOG_WARN << "Ignoring config key '" << key << "': " << raw << " does not fit in an int";
@@ -105,6 +163,22 @@ void ConfigReadString(const nlohmann::json& j, const char* key, std::string* out
   *out = j[key].get<std::string>();
 }
 
+int SessionPresetDefaultDelayMs(QualityPreset preset) {
+  switch (preset) {
+    case QualityPreset::kGame:
+      return 150;  // the preset's whole point is a short buffer
+    case QualityPreset::kCinema:
+      return 400;
+    default:
+      return 0;
+  }
+}
+
+bool ShouldPersistTargetDelayMs(const SessionOptions& options) {
+  if (options.target_delay_ms <= 0) return false;
+  return options.target_delay_ms != SessionPresetDefaultDelayMs(options.preset);
+}
+
 SessionOptions BuildSessionOptions(const AppConfig& cfg, const SessionOverrides& overrides) {
   SessionOptions opts;
   opts.preset = overrides.preset.value_or(cfg.quality_preset);
@@ -112,12 +186,11 @@ SessionOptions BuildSessionOptions(const AppConfig& cfg, const SessionOverrides&
   opts.video_codec = overrides.video_codec.value_or(cfg.preferred_video_codec);
   opts.audio_bitrate_bps = cfg.audio_bitrate_bps;
   opts.target_delay_ms = cfg.target_delay_ms;
+  const int preset_delay = SessionPresetDefaultDelayMs(opts.preset);
   if (overrides.target_delay_ms && *overrides.target_delay_ms > 0) {
     opts.target_delay_ms = *overrides.target_delay_ms;
-  } else if (opts.preset == QualityPreset::kGame) {
-    opts.target_delay_ms = 150;  // the preset's whole point is a short buffer
-  } else if (opts.preset == QualityPreset::kCinema) {
-    opts.target_delay_ms = 400;
+  } else if (preset_delay > 0) {
+    opts.target_delay_ms = preset_delay;
   }
   opts.capture_fps = cfg.capture_fps;
   if (overrides.capture_fps && *overrides.capture_fps > 0) {
@@ -169,9 +242,15 @@ void AppConfig::Validate() {
   if (capture_fps < 0 || capture_fps > 60) {
     capture_fps = 0;
   }
-  target_delay_ms = std::clamp(target_delay_ms, 100, 400);
-  window_width = std::clamp(window_width, 760, 1600);
-  window_height = std::clamp(window_height, 560, 1200);
+  // The controller clamps playout delay to >= kMinPlayoutDelayMs, so anything
+  // below that would be persisted, shown in Settings and then silently ignored
+  // by every session (the OFFER carries the configured value).
+  target_delay_ms = std::clamp(target_delay_ms, AdaptiveController::kMinPlayoutDelayMs, 400);
+  // Same minimum the GTK window itself enforces (gtk_widget_set_size_request in
+  // GuiApp::BuildUi): a stricter clamp here would rewrite a size the front-end
+  // is allowed to save.
+  window_width = std::clamp(window_width, 440, 1600);
+  window_height = std::clamp(window_height, 500, 1200);
   launch_timeout_s = std::clamp(launch_timeout_s, 3, 15);
   answer_timeout_s = std::clamp(answer_timeout_s, 3, 10);
   audio_bitrate_bps = std::clamp(audio_bitrate_bps, 64000u, 256000u);
@@ -199,22 +278,39 @@ std::string ConfigStore::GetDefaultConfigPath() {
   }
 #if defined(_WIN32)
   const char* appdata = std::getenv("APPDATA");
-  if (appdata) {
-    return (fs::path(appdata) / "CastMirror" / "config.json").string();
-  }
-  return "config.json";
+  // Same fallback as CastmirrorConfigDir()/Logger::GetDefaultJsonPath(), so a
+  // process without APPDATA/HOME keeps its settings next to its logs instead of
+  // dropping them into whatever the CWD happens to be.
+  const fs::path base = appdata ? fs::path(appdata) : fs::path("C:\\ProgramData");
+  return (base / "CastMirror" / "config.json").string();
 #else
   const char* home = std::getenv("HOME");
-  if (home) {
-    return (fs::path(home) / ".config" / "castmirror" / "config.json").string();
-  }
-  return "config.json";
+  return (fs::path(home ? home : "/tmp") / ".config" / "castmirror" / "config.json").string();
 #endif
 }
 
 bool ConfigStore::Load(const std::string& custom_path) {
   std::lock_guard<std::mutex> io_lock(io_mutex_);
-  std::string path_to_load = custom_path.empty() ? config_path_ : custom_path;
+  const std::string path_to_load = custom_path.empty() ? config_path_ : custom_path;
+  last_load_ok_ = LoadLocked(path_to_load);
+  if (last_load_ok_) {
+    return true;
+  }
+  // The file is present but unusable (torn write from an older build, hand-edit
+  // typo, non-object root). Recover the backup instead of running on defaults:
+  // the next Save() would otherwise overwrite both copies and the settings would
+  // be gone for good (A17-F3). last_load_ok_ stays false so that Save() does not
+  // copy the corrupt file over the very backup we just used.
+  const std::string bak_path = path_to_load + ".bak";
+  std::error_code bak_ec;
+  if (fs::exists(bak_path, bak_ec) && LoadLocked(bak_path)) {
+    LOG_WARN << "Recovered configuration from " << bak_path << " (the config file was unusable)";
+    return true;
+  }
+  return false;
+}
+
+bool ConfigStore::LoadLocked(const std::string& path_to_load) {
   if (!fs::exists(path_to_load)) {
     LOG_INFO << "Config file does not exist at " << path_to_load << ", using defaults.";
     return false;
@@ -278,10 +374,6 @@ bool ConfigStore::Load(const std::string& custom_path) {
           continue;
         }
         DeviceProfile prof;
-        if (prof_j.contains("target_width"))
-          ConfigReadInt(prof_j, "target_width", &prof.target_width);
-        if (prof_j.contains("target_height"))
-          ConfigReadInt(prof_j, "target_height", &prof.target_height);
         if (prof_j.contains("target_fps")) ConfigReadInt(prof_j, "target_fps", &prof.target_fps);
         if (prof_j.contains("bitrate_kbps"))
           ConfigReadU32(prof_j, "bitrate_kbps", &prof.bitrate_kbps);
@@ -349,11 +441,15 @@ bool ConfigStore::Load(const std::string& custom_path) {
       config_.last_source_name.clear();
     }
     config_.schema_version = 3;
+    // The documented key wins; the older spellings are only read when it is
+    // absent, otherwise a stale alias in the same file silently overrides a
+    // hand-edited "verbose_json_logging".
     if (j.contains("verbose_json_logging"))
       ConfigReadBool(j, "verbose_json_logging", &config_.verbose_json_logging);
-    if (j.contains("verbose_json"))
+    else if (j.contains("verbose_json"))
       ConfigReadBool(j, "verbose_json", &config_.verbose_json_logging);
-    if (j.contains("verboseJson")) ConfigReadBool(j, "verboseJson", &config_.verbose_json_logging);
+    else if (j.contains("verboseJson"))
+      ConfigReadBool(j, "verboseJson", &config_.verbose_json_logging);
     // Env override is handled by Logger, but also respect config flag
     if (j.contains("launch_timeout_s"))
       ConfigReadInt(j, "launch_timeout_s", &config_.launch_timeout_s);
@@ -387,7 +483,10 @@ bool ConfigStore::Load(const std::string& custom_path) {
 
 bool ConfigStore::Save(const std::string& custom_path) {
   // Saves and loads share io_mutex_ so concurrent readers/writers never
-  // interleave on config_.tmp or partially written files.
+  // interleave on config_.tmp or partially written files. It serialises the
+  // file I/O only: the AppConfig itself is handed out by Get()/Mutable() without
+  // a lock, so Save() works on a private snapshot and never mutates config_
+  // while another thread is writing it.
   std::lock_guard<std::mutex> save_lock(io_mutex_);
   std::string path_to_save = custom_path.empty() ? config_path_ : custom_path;
 
@@ -397,33 +496,37 @@ bool ConfigStore::Save(const std::string& custom_path) {
       fs::create_directories(dir);
     }
 
-    config_.Validate();
+    // Serialise a validated snapshot rather than the live config_: Save() runs on
+    // worker threads (CastEngine::StartCasting) while the GUI main thread assigns
+    // to config_ through Mutable(), so the dump must never walk the shared object
+    // (torn std::string / std::map members), and a rejected value must not be able
+    // to make it throw (A17-F4).
+    AppConfig snapshot = config_;
+    snapshot.Validate();
     nlohmann::json j;
-    j["schema_version"] = config_.schema_version;
-    j["last_device_id"] = config_.last_device_id;
-    j["last_device_name"] = config_.last_device_name;
-    j["last_device_ip"] = config_.last_device_ip;
-    j["last_display_id"] = config_.last_display_id;
-    j["last_source_kind"] = config_.last_source_kind;
-    j["last_source_id"] = config_.last_source_id;
-    j["last_source_name"] = config_.last_source_name;
-    j["audio_enabled"] = config_.audio_enabled;
-    j["quality_preset"] = QualityPresetToString(config_.quality_preset);
-    j["preferred_video_codec"] = VideoCodecToString(config_.preferred_video_codec);
-    j["target_delay_ms"] = config_.target_delay_ms;
-    j["max_bitrate_kbps"] = config_.max_bitrate_kbps;
-    j["bitrate_kbps_auto"] = config_.bitrate_kbps_auto;
-    j["bitrate_kbps_high"] = config_.bitrate_kbps_high;
-    j["bitrate_kbps_balanced"] = config_.bitrate_kbps_balanced;
-    j["bitrate_kbps_smooth"] = config_.bitrate_kbps_smooth;
-    j["bitrate_kbps_game"] = config_.bitrate_kbps_game;
-    j["bitrate_kbps_cinema"] = config_.bitrate_kbps_cinema;
+    j["schema_version"] = snapshot.schema_version;
+    j["last_device_id"] = snapshot.last_device_id;
+    j["last_device_name"] = snapshot.last_device_name;
+    j["last_device_ip"] = snapshot.last_device_ip;
+    j["last_display_id"] = snapshot.last_display_id;
+    j["last_source_kind"] = snapshot.last_source_kind;
+    j["last_source_id"] = snapshot.last_source_id;
+    j["last_source_name"] = snapshot.last_source_name;
+    j["audio_enabled"] = snapshot.audio_enabled;
+    j["quality_preset"] = QualityPresetToString(snapshot.quality_preset);
+    j["preferred_video_codec"] = VideoCodecToString(snapshot.preferred_video_codec);
+    j["target_delay_ms"] = snapshot.target_delay_ms;
+    j["max_bitrate_kbps"] = snapshot.max_bitrate_kbps;
+    j["bitrate_kbps_auto"] = snapshot.bitrate_kbps_auto;
+    j["bitrate_kbps_high"] = snapshot.bitrate_kbps_high;
+    j["bitrate_kbps_balanced"] = snapshot.bitrate_kbps_balanced;
+    j["bitrate_kbps_smooth"] = snapshot.bitrate_kbps_smooth;
+    j["bitrate_kbps_game"] = snapshot.bitrate_kbps_game;
+    j["bitrate_kbps_cinema"] = snapshot.bitrate_kbps_cinema;
 
     nlohmann::json profiles_j = nlohmann::json::object();
-    for (const auto& [dev_id, prof] : config_.device_profiles) {
+    for (const auto& [dev_id, prof] : snapshot.device_profiles) {
       nlohmann::json p;
-      p["target_width"] = prof.target_width;
-      p["target_height"] = prof.target_height;
       p["target_fps"] = prof.target_fps;
       p["bitrate_kbps"] = prof.bitrate_kbps;
       p["target_delay_ms"] = prof.target_delay_ms;
@@ -432,34 +535,33 @@ bool ConfigStore::Save(const std::string& custom_path) {
       profiles_j[dev_id] = p;
     }
     j["device_profiles"] = profiles_j;
-    j["enable_tray_on_startup"] = config_.enable_tray_on_startup;
-    j["low_latency_mode"] = config_.low_latency_mode;
-    j["capture_fps"] = config_.capture_fps;
-    j["audio_bitrate_bps"] = config_.audio_bitrate_bps;
-    j["silence_host_speakers"] = config_.silence_host_speakers;
-    j["adaptive_enabled"] = config_.adaptive_enabled;
-    j["subnet_scan_enabled"] = config_.subnet_scan_enabled;
-    j["portal_restore_token"] = config_.portal_restore_token;
-    j["portal_restore_token_kind"] = config_.portal_restore_token_kind;
-    j["first_run_complete"] = config_.first_run_complete;
-    j["window_width"] = config_.window_width;
-    j["window_height"] = config_.window_height;
-    j["notify_on_events"] = config_.notify_on_events;
-    j["force_software_encode"] = config_.force_software_encode;
-    j["force_x11_capture"] = config_.force_x11_capture;
-    j["close_to_tray"] = config_.close_to_tray;
-    j["verbose_json_logging"] = config_.verbose_json_logging;
-    j["verbose_json"] = config_.verbose_json_logging;
-    j["launch_timeout_s"] = config_.launch_timeout_s;
-    j["answer_timeout_s"] = config_.answer_timeout_s;
-    j["adaptive_resolution_enabled"] = config_.adaptive_resolution_enabled;
-    j["verify_device_cert"] = config_.verify_device_cert;
-    j["latency_hud_enabled"] = config_.latency_hud_enabled;
-    j["show_cursor"] = config_.show_cursor;
-    j["audio_process_name"] = config_.audio_process_name;
-    j["global_hotkeys"] = config_.global_hotkeys;
-    j["reconnect_window_s"] = config_.reconnect_window_s;
-    j["ui_theme"] = config_.ui_theme;
+    j["enable_tray_on_startup"] = snapshot.enable_tray_on_startup;
+    j["low_latency_mode"] = snapshot.low_latency_mode;
+    j["capture_fps"] = snapshot.capture_fps;
+    j["audio_bitrate_bps"] = snapshot.audio_bitrate_bps;
+    j["silence_host_speakers"] = snapshot.silence_host_speakers;
+    j["adaptive_enabled"] = snapshot.adaptive_enabled;
+    j["subnet_scan_enabled"] = snapshot.subnet_scan_enabled;
+    j["portal_restore_token"] = snapshot.portal_restore_token;
+    j["portal_restore_token_kind"] = snapshot.portal_restore_token_kind;
+    j["first_run_complete"] = snapshot.first_run_complete;
+    j["window_width"] = snapshot.window_width;
+    j["window_height"] = snapshot.window_height;
+    j["notify_on_events"] = snapshot.notify_on_events;
+    j["force_software_encode"] = snapshot.force_software_encode;
+    j["force_x11_capture"] = snapshot.force_x11_capture;
+    j["close_to_tray"] = snapshot.close_to_tray;
+    j["verbose_json_logging"] = snapshot.verbose_json_logging;
+    j["launch_timeout_s"] = snapshot.launch_timeout_s;
+    j["answer_timeout_s"] = snapshot.answer_timeout_s;
+    j["adaptive_resolution_enabled"] = snapshot.adaptive_resolution_enabled;
+    j["verify_device_cert"] = snapshot.verify_device_cert;
+    j["latency_hud_enabled"] = snapshot.latency_hud_enabled;
+    j["show_cursor"] = snapshot.show_cursor;
+    j["audio_process_name"] = snapshot.audio_process_name;
+    j["global_hotkeys"] = snapshot.global_hotkeys;
+    j["reconnect_window_s"] = snapshot.reconnect_window_s;
+    j["ui_theme"] = snapshot.ui_theme;
 
     // Atomic write: write to tmp + fsync + rename, backup previous
     std::string tmp_path = path_to_save + ".tmp";
@@ -467,18 +569,39 @@ bool ConfigStore::Save(const std::string& custom_path) {
     {
       std::ofstream file(tmp_path, std::ios::out | std::ios::trunc);
       if (!file.is_open()) return false;
-      file << j.dump(2) << std::endl;
+      // dump() is strict about UTF-8 by default and throws on a window title or
+      // device name that is not valid UTF-8, which used to make every later save
+      // in the process fail (A17-F1). Replace the bad bytes instead.
+      file << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
       file.flush();
       if (!file.good()) {
         LOG_ERROR << "Failed to write configuration to " << tmp_path;
         return false;  // keep the previous file rather than renaming a truncated one over it
       }
     }
+    SyncFileToDisk(tmp_path);
     try {
-      // Backup existing
-      if (fs::exists(path_to_save)) {
+      // Backup existing, but only from a file that parsed successfully: copying a
+      // corrupt config.json over config.json.bak destroys the last good copy at
+      // exactly the moment a restore is needed (A17-F3).
+      if (last_load_ok_ && fs::exists(path_to_save)) {
+        // The backup is the recovery copy for a torn config.json, so it must
+        // never be the file that is mid-write: a copy straight onto bak_path
+        // truncates it, and a crash during that copy loses the last good file
+        // at exactly the moment Load() would fall back to it. Same rule as the
+        // main file: write a sibling, sync it, rename it into place.
         std::error_code ec;
-        fs::copy_file(path_to_save, bak_path, fs::copy_options::overwrite_existing, ec);
+        const std::string bak_tmp_path = bak_path + ".tmp";
+        fs::copy_file(path_to_save, bak_tmp_path, fs::copy_options::overwrite_existing, ec);
+        if (!ec) {
+          SyncFileToDisk(bak_tmp_path);
+          fs::rename(bak_tmp_path, bak_path, ec);
+        }
+        if (ec) {
+          std::error_code cleanup_ec;
+          fs::remove(bak_tmp_path, cleanup_ec);
+          LOG_WARN << "Could not refresh config backup " << bak_path << ": " << ec.message();
+        }
       }
       std::error_code ec;
       fs::rename(tmp_path, path_to_save, ec);
@@ -488,11 +611,17 @@ bool ConfigStore::Save(const std::string& custom_path) {
         std::error_code remove_ec;
         fs::remove(tmp_path, remove_ec);
         if (ec) return false;
+        SyncFileToDisk(path_to_save);
       }
+      SyncParentDirToDisk(path_to_save);
     } catch (const std::exception& e) {
       LOG_ERROR << "Atomic save failed: " << e.what();
       return false;
     }
+    // Keep the in-memory view normalised as before, and remember that the file
+    // now holds JSON we wrote ourselves, so the next save may back it up.
+    config_ = snapshot;
+    last_load_ok_ = true;
     BumpRevision();
     LOG_INFO << "Saved configuration to " << path_to_save;
     return true;

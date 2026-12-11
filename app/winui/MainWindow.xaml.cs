@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using System.Threading;
 using System.ComponentModel;
 using Microsoft.UI.Windowing;
@@ -89,8 +88,17 @@ namespace CastMirror
         {
             ExtendsContentIntoTitleBar = true;
             // Tall caption buttons (48 DIP) match the bar's height, so the glyphs
-            // sit on the same centre line as the controls beside them.
-            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+            // sit on the same centre line as the controls beside them. Tall exists
+            // on Windows 11 only; Windows 10 keeps the default height and the bar
+            // still works.
+            try
+            {
+                AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+            }
+            catch (Exception ex)
+            {
+                LogService.Log($"[titlebar] tall caption buttons unavailable: {ex.Message}");
+            }
             SetTitleBar(TitleBarGrid);
             // RightInset is in physical pixels and changes with the display scale.
             TitleBarGrid.SizeChanged += (_, _) =>
@@ -238,10 +246,10 @@ namespace CastMirror
             // display scale rises - 640x400 DIPs at 200%, with the three-column
             // shell crushed. WindowScaler converts to the monitor's scale and
             // clamps to its work area.
-            // The engine's default size (920x700) means "never saved" here.
             CastMirrorSettings saved = ViewModel.Settings;
-            bool hasSavedSize = saved.WindowWidth >= MinWidthDip && saved.WindowHeight >= MinHeightDip &&
-                                !(saved.WindowWidth == 920 && saved.WindowHeight == 700);
+            // The engine's default size (920x700) is below the minimum, so it fails
+            // this test like "never saved" should.
+            bool hasSavedSize = saved.WindowWidth >= MinWidthDip && saved.WindowHeight >= MinHeightDip;
             WindowScaler.ResizeToDips(AppWindow,
                 hasSavedSize ? saved.WindowWidth : DefaultWidthDip,
                 hasSavedSize ? saved.WindowHeight : DefaultHeightDip);
@@ -393,7 +401,7 @@ namespace CastMirror
             ViewModel.SearchText = box.Text;
         }
 
-        /// <summary>Focuses the search field (Ctrl+K) and clears any selection.</summary>
+        /// <summary>Focuses the search field (Ctrl+K).</summary>
         private void FocusSearch()
         {
             SearchBox.Focus(FocusState.Programmatic);
@@ -525,8 +533,7 @@ namespace CastMirror
         /// </summary>
         private void StartTrayInBackground(TrayIconService tray)
         {
-            Thread? worker = null;
-            worker = new Thread(() =>
+            new Thread(() =>
             {
                 bool started = false;
                 try
@@ -536,10 +543,6 @@ namespace CastMirror
                 catch (Exception ex)
                 {
                     ViewModels.MainViewModel.LogError(ex);
-                }
-                finally
-                {
-                    GC.KeepAlive(worker);
                 }
 
                 // The outcome is only known here, on the worker: reporting a
@@ -568,8 +571,7 @@ namespace CastMirror
             {
                 IsBackground = true,
                 Name = "CastMirrorTrayStart"
-            };
-            worker.Start();
+            }.Start();
         }
 
         private void ShowFromTray()

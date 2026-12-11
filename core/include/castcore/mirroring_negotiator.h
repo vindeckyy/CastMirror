@@ -44,7 +44,8 @@ class MirroringNegotiator {
                                      bool include_audio, const StreamEncryptionKeys& video_keys,
                                      const StreamEncryptionKeys& audio_keys,
                                      VideoCodec video_codec = VideoCodec::kH264,
-                                     int target_delay_ms = 400, int audio_bitrate_bps = 192000);
+                                     int target_delay_ms = 400, int audio_bitrate_bps = 192000,
+                                     int max_video_bitrate_kbps = 0);
 
   static std::string CreateStatusJson(int seq_num, const StreamStats& stats);
 

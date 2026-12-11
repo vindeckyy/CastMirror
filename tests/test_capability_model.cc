@@ -69,6 +69,25 @@ TEST(CapabilityModelTest, UserCaptureFpsIsClampedToDeviceMax) {
   EXPECT_EQ(low.current_framerate, 24);
 }
 
+// A portal backend reports 0x0 until its first frame; min(0, cap) then handed
+// the encoder a zero width and every scaler a zero height to divide by. An
+// unknown size means "use what the device can show".
+TEST(CapabilityModelTest, ZeroDisplaySizeFallsBackToDeviceCapability) {
+  CastDevice dev;
+  dev.model_name = "Chromecast Ultra";
+  const auto stats = CapabilityModel::GetRecommendedSettings(dev, QualityPreset::kHigh, 0, 0, 0);
+  EXPECT_EQ(stats.current_resolution.width, 3840);
+  EXPECT_EQ(stats.current_resolution.height, 2160);
+  EXPECT_GT(stats.bitrate_kbps, 0u);
+  EXPECT_GT(stats.current_framerate, 0);
+
+  CastDevice gen2;
+  gen2.model_name = "NC2-6A5";
+  const auto low = CapabilityModel::GetRecommendedSettings(gen2, QualityPreset::kAuto, 0, 0, 0);
+  EXPECT_EQ(low.current_resolution.width, 1920);
+  EXPECT_EQ(low.current_resolution.height, 1080);
+}
+
 TEST(CapabilityModelTest, GameAndCinemaPresetsAreDistinctFromAuto) {
   CastDevice dev;
   dev.model_name = "Chromecast Ultra";

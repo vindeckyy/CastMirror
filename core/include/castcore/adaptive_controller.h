@@ -46,12 +46,17 @@ class AdaptiveController {
 
   // Dynamic playout delay target
   void SetPlayoutDelayMs(int delay_ms);
-  void SetTargetDelayMs(int delay_ms) { SetPlayoutDelayMs(delay_ms); }
   int GetPlayoutDelayMs() const { return current_target_delay_ms_; }
   int GetCurrentTargetDelayMs() const { return current_target_delay_ms_; }
 
   // Called on each RTCP feedback packet
   void OnFeedback(const RtcpFeedback& feedback);
+
+  // Local pipeline pressure, sampled once every two seconds: the p90 of the
+  // frame pipeline time as a fraction of the frame budget, and the fraction of
+  // captured frames the newest-frame mailbox had to supersede. Three consecutive
+  // squeezed windows mark the rung for a downshift that keeps the frame rate.
+  void ReportEncodeUtilization(double p90_fraction_of_budget, double dropped_fraction);
   // Clear transient RTCP pressure after a new transport/reconnect while
   // preserving the selected ladder rung and user bitrate cap.
   void ResetFeedbackWindow();
@@ -102,7 +107,6 @@ class AdaptiveController {
   void StepUpPlayoutDelay();
   void StepDownPlayoutDelay();
 
-  QualityPreset preset_ = QualityPreset::kAuto;
   std::vector<LadderRung> ladder_;
   int current_rung_idx_ = 0;
   uint32_t current_bitrate_kbps_ = 6000;
@@ -162,6 +166,16 @@ class AdaptiveController {
   std::chrono::steady_clock::time_point last_eval_time_;
   std::chrono::steady_clock::time_point last_downshift_time_;
   std::chrono::steady_clock::time_point last_floor_warning_time_{};
+
+  // Encode-pressure state. ReportEncodeUtilization and CheckAdaptation both run
+  // on the adaptation thread, so this is guarded by state_mutex_ rather than
+  // atomics.
+  int encode_pressure_windows_ = 0;
+  bool encode_pressure_pending_ = false;
+  double last_encode_utilization_ = 0.0;
+  std::chrono::steady_clock::time_point last_encode_pressure_time_{};
+  std::chrono::steady_clock::time_point last_encode_downshift_time_{};
+  std::chrono::steady_clock::time_point last_encode_disabled_warn_{};
 };
 
 }  // namespace castcore

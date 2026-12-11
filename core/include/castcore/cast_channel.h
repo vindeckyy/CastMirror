@@ -51,9 +51,11 @@ class CastChannel {
 
   bool ConnectVirtual(const std::string& destination_id,
                       const std::string& source_id = kPlatformSenderId);
-  bool DisconnectVirtual(const std::string& destination_id,
-                         const std::string& source_id = kPlatformSenderId);
 
+  // Each returns the requestId of the message it actually put on the wire, or
+  // -1 when the send failed (channel closed, write error). Request ids start
+  // at 1, so -1 is unambiguous: the caller must fail now instead of waiting
+  // for a reply that can never arrive.
   int LaunchApp(const std::string& app_id);
   int StopApp(const std::string& session_id);
   int RequestReceiverStatus();
@@ -62,11 +64,9 @@ class CastChannel {
   void SetStatusCallback(StatusCallback callback);
   void SetAppTransportId(const std::string& transport_id);
 
-  std::string GetConnectedIp() const { return ip_address_; }
   bool HeartbeatTimedOut() const;
 
   void SetVerifyDeviceCert(bool verify) { verify_device_cert_ = verify; }
-  bool GetVerifyDeviceCert() const { return verify_device_cert_; }
 
  private:
   void NoteIncomingPong();
@@ -80,9 +80,13 @@ class CastChannel {
 
   std::string ip_address_;
   std::string app_transport_id_;
-  uint16_t port_ = 8009;
   std::atomic<bool> is_connected_{false};
   std::atomic<bool> should_stop_{false};
+  // Bumped by every Connect() before it starts its threads. The receive and
+  // heartbeat loops capture it on entry and stop when it changes, so a loop
+  // that ReleaseConnection() had to detach (teardown arriving on its own
+  // callback) can never read or write the SSL* of a later connection.
+  std::atomic<uint32_t> generation_{0};
   bool verify_device_cert_ = true;
 
   // Atomic so Disconnect() can shut the socket down from another thread to abort

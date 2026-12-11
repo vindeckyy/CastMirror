@@ -91,10 +91,12 @@ bool StopRequested() {
   timeval timeout{0, 0};
   if (select(STDIN_FILENO + 1, &read_set, nullptr, nullptr, &timeout) > 0) {
     char buffer[64];
-    if (::read(STDIN_FILENO, buffer, sizeof(buffer)) > 0) {
-      for (char c : buffer) {
-        if (c == '\n' || c == '\r') return true;
-      }
+    const ssize_t count = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+    // Only the bytes the read filled are meaningful; the rest of the buffer is
+    // indeterminate and may hold a newline from an earlier call on this stack.
+    for (ssize_t i = 0; i < count; ++i) {
+      const char c = buffer[i];
+      if (c == '\n' || c == '\r') return true;
     }
   }
 #endif
@@ -190,6 +192,7 @@ int main(int argc, char** argv) {
   std::string auth_probe_arg;
   int display_id_arg = 0;
   std::string window_id_arg;
+  int window_id_value = 0;
   bool list_windows = false;
   bool list_displays = false;
   QualityPreset preset_arg = QualityPreset::kAuto;
@@ -244,6 +247,7 @@ int main(int argc, char** argv) {
                    "' (expected a window id from --list-windows)");
       }
       window_id_arg = value;
+      window_id_value = static_cast<int>(parsed);
       interactive_mode = false;
     } else if (arg == "--list-windows") {
       list_windows = true;
@@ -315,7 +319,10 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (!window_id_arg.empty() && !list_windows && !list_displays && auth_probe_arg.empty()) {
+  if (!auth_probe_arg.empty() && (!window_id_arg.empty() || display_given)) {
+    UsageError("--auth-probe cannot be combined with --window or --display");
+  }
+  if (!window_id_arg.empty() && !list_windows && !list_displays) {
     if (target_device_arg.empty()) {
       UsageError("--window requires --device <IP or ID>");
     }
@@ -408,16 +415,7 @@ int main(int argc, char** argv) {
     const bool cast_window = !window_id_arg.empty();
     bool started = false;
     if (cast_window) {
-      int win_id = 0;
-      long long parsed = 0;
-      // Already validated at parse time; re-parsed here to keep the value in
-      // the same integer type the capture source uses.
-      if (!ParseInteger(window_id_arg, 0, std::numeric_limits<int>::max(), &parsed)) {
-        std::cerr << "Invalid window ID: " << window_id_arg << "\n";
-        engine.Shutdown();
-        return kExitUsage;
-      }
-      win_id = static_cast<int>(parsed);
+      const int win_id = window_id_value;
       // Resolve window title for stats/persistence.
       std::string win_title;
       for (const auto& w : engine.GetWindows()) {
@@ -483,7 +481,10 @@ int main(int argc, char** argv) {
   }
 
   while (true) {
-    if (StopRequested()) break;
+    // Only Ctrl+C quits here. A stray newline left in the tty buffer (the cast
+    // wait consumes one Enter, a second can land during StopCasting) must fall
+    // through to std::cin >> input, which skips it as whitespace.
+    if (g_interrupted.load()) break;
     auto devices = engine.GetDevices();
     auto displays = engine.GetDisplays();
     const auto& cfg = engine.GetConfig();
@@ -589,7 +590,7 @@ int main(int argc, char** argv) {
       engine.GetDiscovery().AddOrUpdateDevice(d);
     } else if (input == "L" || input == "l") {
       std::cout << "\nConnecting to last device...\n";
-      if (engine.StartCastingLastDevice()) {
+      if (engine.StartCastingLastDevice(build_cli_overrides())) {
         std::cout << "\n\033[1;32m[LIVE] Mirroring active! Press Ctrl+C or Enter to stop "
                      "casting.\033[0m\n";
         WaitForInteractiveSessionEnd(engine);

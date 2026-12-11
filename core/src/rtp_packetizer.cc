@@ -27,6 +27,14 @@ RtpPacketizer::~RtpPacketizer() = default;
 std::vector<RtpPacket> RtpPacketizer::PacketizeFrame(const EncodedFrame& encrypted_frame) {
   std::vector<RtpPacket> packets;
 
+  if (encrypted_frame.data.empty()) {
+    // FrameCrypto fails closed, so an empty payload means this frame was never
+    // encrypted. Packetising it would put a header-only RTP packet on the wire
+    // that the receiver would try to decode as media, so drop it here.
+    LOG_ERROR << "RtpPacketizer: frame " << encrypted_frame.frame_id << " has no payload";
+    return packets;
+  }
+
   bool is_key_frame = (encrypted_frame.dependency == FrameDependency::kKeyFrame);
   // Open Screen always sets the RFID bit and always writes the 1-byte
   // referenced_frame_id, including on keyframes (base Cast header = 19 bytes).
@@ -75,7 +83,6 @@ std::vector<RtpPacket> RtpPacketizer::PacketizeFrame(const EncodedFrame& encrypt
     pkt.frame_id = encrypted_frame.frame_id;
     pkt.packet_id = pid;
     pkt.max_packet_id = max_packet_id;
-    pkt.is_key_frame = is_key_frame;
     pkt.capture_time = encrypted_frame.capture_time;
 
     pkt.data.resize(current_header_size + chunk_len);

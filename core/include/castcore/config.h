@@ -14,8 +14,6 @@
 namespace castcore {
 
 struct DeviceProfile {
-  int target_width = 0;
-  int target_height = 0;
   int target_fps = 0;
   uint32_t bitrate_kbps = 0;
   int target_delay_ms = 200;
@@ -103,7 +101,8 @@ struct SessionOverrides {
   std::optional<bool> enable_audio;
   std::optional<VideoCodec> video_codec;
   std::optional<uint32_t> video_bitrate_kbps;  // unset or 0 = the preset's bitrate
-  std::optional<int> target_delay_ms;  // unset or <= 0 = the configured delay
+  std::optional<int> target_delay_ms;  // unset or <= 0 = the configured delay, except
+                                       // Game (150 ms) and Cinema (400 ms), which pin it
   std::optional<int> capture_fps;  // unset or <= 0 = follow the display
   std::optional<bool> verify_device_cert;
   std::optional<CaptureSource> source;
@@ -120,6 +119,19 @@ struct SessionOverrides {
 // settings - it overwrites the user's saved ones. Routing every entry point
 // through one builder is what keeps that impossible.
 SessionOptions BuildSessionOptions(const AppConfig& cfg, const SessionOverrides& overrides = {});
+
+// The playout delay a preset pins regardless of the saved setting, or 0 when the
+// preset uses the delay the user configured.
+int SessionPresetDefaultDelayMs(QualityPreset preset);
+
+// Whether a session's playout delay should be written back to the saved config.
+//
+// StartCasting persists the options a session ran with, so they become the next
+// session's "last used" settings (see BuildSessionOptions above). That is right
+// for a delay the caller or the user chose and wrong for one the preset derived:
+// a Game cast would otherwise overwrite a hand-set delay, and a later Balanced
+// cast would silently inherit the Game buffer.
+bool ShouldPersistTargetDelayMs(const SessionOptions& options);
 
 // ---------------------------------------------------------------------------
 // Strict JSON getters, shared by ConfigStore::Load (config file) and the C
@@ -151,10 +163,18 @@ class ConfigStore {
 
  private:
   ConfigStore();
+  // The body of Load(); the caller holds io_mutex_ so a recovery from the
+  // .bak file can be attempted without locking recursively.
+  bool LoadLocked(const std::string& path_to_load);
+
   AppConfig config_;
   std::string config_path_;
   mutable std::mutex io_mutex_;
   std::atomic<uint64_t> revision_{0};
+  // Whether the file at config_path_ is known to hold valid JSON. Save() only
+  // refreshes the .bak from it when this is true, so a corrupt file can never
+  // overwrite the last good backup. Guarded by io_mutex_.
+  bool last_load_ok_ = false;
 };
 
 }  // namespace castcore

@@ -23,7 +23,6 @@ class StateMachine {
   bool CanTransitionTo(SessionState new_state) const;
 
   void RegisterCallback(StateCallback callback);
-  void Reset();
 
   bool IsActive() const {
     SessionState s = GetState();
@@ -38,11 +37,6 @@ class StateMachine {
   // Reports in Release as well as asserting in debug; see types.h.
   void AssertCaptureInvariant(bool capture_running, const char* context = "StateMachine") const {
     ::castcore::CheckCaptureInvariant(IsActive(), capture_running, context);
-  }
-
-  // Convenience: check if transition would be valid without mutating state.
-  bool CanTransitionVia(const SessionState from, SessionState to) const {
-    return IsValidTransition(from, to);
   }
 
  private:

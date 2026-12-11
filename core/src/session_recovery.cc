@@ -29,7 +29,7 @@ void SessionRecovery::Reset() {
     const auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(
                                std::chrono::steady_clock::now() - recovery_start_time_)
                                .count();
-    LOG_INFO << "Session Recovery Succeeded (resolved after " << elapsed_s << "s)";
+    LOG_INFO << "Session recovery window closed after " << elapsed_s << "s";
   }
   is_recovering_ = false;
   attempt_count_ = 0;

@@ -31,6 +31,21 @@ constexpr int kMinShareableWindowPx = 100;
 // Size of the placeholder frame that signals "source is gone" to the session.
 constexpr int kSourceLostFrameSize = 2;
 
+// The window's visible frame. GetWindowRect includes the invisible resize border
+// on Windows 10+, so using it pads the crop with desktop pixels around the
+// window; DWMWA_EXTENDED_FRAME_BOUNDS is the rect the window really shows.
+RECT VisibleWindowRect(HWND hwnd) {
+  RECT r{};
+  using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+  static const auto dwm_get = reinterpret_cast<DwmGetWindowAttributeFn>(
+      GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmGetWindowAttribute"));
+  constexpr DWORD kExtendedFrameBounds = 9;  // DWMWA_EXTENDED_FRAME_BOUNDS
+  if (!dwm_get || FAILED(dwm_get(hwnd, kExtendedFrameBounds, &r, sizeof(r)))) {
+    GetWindowRect(hwnd, &r);
+  }
+  return r;
+}
+
 // Human-readable name for the DXGI failures that actually stop enumeration, so
 // a log line names the condition instead of only a number.
 const char* DxgiErrorName(HRESULT hr) {
@@ -100,7 +115,14 @@ std::vector<OutputEntry> EnumerateOutputs(HRESULT* first_error = nullptr) {
       OutputEntry e;
       e.adapter = adapter;
       e.output = output;
-      output->GetDesc(&e.desc);
+      // A failed GetDesc leaves a zeroed rect, which would publish a phantom
+      // display (0x0, not attached) and, if it were selected, a 0x0 output rect
+      // that silently disables capture. Report it instead.
+      const HRESULT desc_hr = output->GetDesc(&e.desc);
+      if (FAILED(desc_hr)) {
+        if (failure == S_OK) failure = desc_hr;
+        break;
+      }
       out.push_back(std::move(e));
     }
   }
@@ -163,14 +185,14 @@ bool DisplayCaptureWgc::Start(const CaptureSource& source, int target_fps) {
     if (!wgc_disabled) {
       wgc_window_ = WgcWindowSource::Create(target_hwnd_);
       if (wgc_window_) {
+        using_wgc_ = true;
         running_ = true;
         worker_thread_ = std::thread(&DisplayCaptureWgc::WindowCaptureLoop, this);
         return true;
       }
     }
 
-    RECT wr{};
-    GetWindowRect(target_hwnd_, &wr);
+    const RECT wr = VisibleWindowRect(target_hwnd_);
     output_index_ = OutputIndexForRect(wr);
     if (output_index_ < 0) {
       LOG_ERROR << "No DXGI output found containing capture window";
@@ -291,6 +313,9 @@ void DisplayCaptureWgc::Stop() {
     worker_thread_.join();
   }
 #if defined(_WIN32)
+  // Cleared before the source is destroyed, so a concurrent BackendName() never
+  // claims WGC for a source that is being torn down.
+  using_wgc_ = false;
   wgc_window_.reset();
   DestroyCursorDib();
   desk_dupl_.Reset();
@@ -393,8 +418,10 @@ std::vector<WindowInfo> DisplayCaptureWgc::EnumerateWindows() {
         auto* c = reinterpret_cast<EnumContext*>(lparam);
         wchar_t title[256];
         if (GetWindowTextW(hwnd, title, 256) > 0) {
-          RECT r;
-          GetWindowRect(hwnd, &r);
+          RECT r{};
+          // A window can be destroyed between the visibility check and this
+          // call; skipping it beats publishing uninitialised geometry.
+          if (!GetWindowRect(hwnd, &r)) return TRUE;
           int w = r.right - r.left;
           int h = r.bottom - r.top;
           if (w > kMinShareableWindowPx && h > kMinShareableWindowPx) {
@@ -472,13 +499,24 @@ bool DisplayCaptureWgc::EnsureCursorDib(int w, int h) {
     cursor_dc_ = nullptr;
     return false;
   }
-  SelectObject(cursor_dc_, cursor_bitmap_);
+  cursor_old_bitmap_ = SelectObject(cursor_dc_, cursor_bitmap_);
+  if (!cursor_old_bitmap_) {
+    DeleteObject(cursor_bitmap_);
+    cursor_bitmap_ = nullptr;
+    DeleteDC(cursor_dc_);
+    cursor_dc_ = nullptr;
+    return false;
+  }
   cursor_dib_w_ = w;
   cursor_dib_h_ = h;
   return true;
 }
 
 void DisplayCaptureWgc::DestroyCursorDib() {
+  if (cursor_dc_ && cursor_old_bitmap_) {
+    SelectObject(cursor_dc_, cursor_old_bitmap_);
+    cursor_old_bitmap_ = nullptr;
+  }
   if (cursor_bitmap_) {
     DeleteObject(cursor_bitmap_);
     cursor_bitmap_ = nullptr;
@@ -553,7 +591,13 @@ void DisplayCaptureWgc::CompositeCursor(std::vector<uint8_t>* bgra, int w, int h
         static_cast<size_t>(copy_w) * 4);
   }
 
-  DrawIconEx(cursor_dc_, local_x, local_y, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+  // Draw the sprite at the DIB's own origin: the DIB is sprite-sized, and only
+  // the covered box is copied back out, so the box copy is what clips. Drawing
+  // at (local_x, local_y) would shift the pointer inward by exactly the amount
+  // that was clipped and pin it to the frame edge; the explicit size keeps a
+  // large cursor at its real extent instead of the SM_CXICON default that
+  // cxWidth/cyHeight == 0 selects.
+  DrawIconEx(cursor_dc_, 0, 0, ci.hCursor, sprite_w, sprite_h, 0, nullptr, DI_NORMAL);
 
   for (int row = 0; row < copy_h; ++row) {
     std::memcpy(
@@ -658,17 +702,9 @@ void DisplayCaptureWgc::WindowCaptureLoop() {
   FramePacer pacer;
   pacer.SetTargetFps(target_fps_);
 
-  // Where the window sits on screen, for pointer compositing: the visible frame,
-  // not GetWindowRect, which includes the invisible resize border on Windows 10+.
+  // Where the window sits on screen, for pointer compositing.
   auto window_origin = [this]() {
-    RECT r{};
-    using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
-    static const auto dwm_get = reinterpret_cast<DwmGetWindowAttributeFn>(
-        GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmGetWindowAttribute"));
-    constexpr DWORD kExtendedFrameBounds = 9;
-    if (!dwm_get || FAILED(dwm_get(target_hwnd_, kExtendedFrameBounds, &r, sizeof(r)))) {
-      GetWindowRect(target_hwnd_, &r);
-    }
+    const RECT r = VisibleWindowRect(target_hwnd_);
     return POINT{r.left, r.top};
   };
 
@@ -691,9 +727,21 @@ void DisplayCaptureWgc::WindowCaptureLoop() {
     }
 
     CapturedVideoFrame frame;
-    if (wgc_window_->TryGetFrame(&frame)) {
+    // Refill a buffer the pacer has already superseded instead of allocating and
+    // zero-filling a full frame per capture; the source only reallocates when the
+    // recycled buffer is the wrong size.
+    frame.data = pacer.TakeSupersededBuffer();
+    const WgcWindowSource::FrameResult got = wgc_window_->TryGetFrame(&frame);
+    if (got == WgcWindowSource::FrameResult::kFrame) {
       const POINT origin = window_origin();
       pacer.Submit(std::move(frame), origin.x, origin.y);
+    } else if (got == WgcWindowSource::FrameResult::kFailed) {
+      // The window still exists but the capture itself is gone (pool closed,
+      // device removed). Re-sending the last frame would freeze the picture
+      // without the session ever noticing, so report the source lost instead.
+      EmitSourceLost(frame_start);
+      LOG_WARN << "Windows.Graphics.Capture stopped delivering frames; stopping window capture";
+      break;
     } else {
       // Nothing new: wait a short slice so the next pacer tick lands on time.
       const int wait_ms = pacer.WaitSliceMs(std::chrono::steady_clock::now());
@@ -750,8 +798,7 @@ void DisplayCaptureWgc::CaptureLoop() {
         std::this_thread::sleep_for(interval);
         continue;
       }
-      RECT wr{};
-      GetWindowRect(target_hwnd_, &wr);
+      const RECT wr = VisibleWindowRect(target_hwnd_);
       int best = OutputIndexForRect(wr);
       if (best >= 0 && best != output_index_) {
         LOG_INFO << "Capture window moved to output " << best << "; switching duplication";

@@ -138,7 +138,7 @@
                             <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{ThemeResource ShellNavHoverColor}" />
                             <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="{ThemeResource ShellNavHoverColor}" />
                         </StackPanel.Resources>
-                        <Button x:Name="NavHome" Style="{StaticResource NavRailButtonStyle}"
+                        <Button Style="{StaticResource NavRailButtonStyle}"
                                 Tag="Home" Click="OnNavClick"
                                 AutomationProperties.Name="Home">
                             <Grid>
@@ -152,7 +152,7 @@
                                 </StackPanel>
                             </Grid>
                         </Button>
-                        <Button x:Name="NavDevices" Style="{StaticResource NavRailButtonStyle}"
+                        <Button Style="{StaticResource NavRailButtonStyle}"
                                 Tag="Devices" Click="OnNavClick"
                                 AutomationProperties.Name="Devices">
                             <Grid>
@@ -166,7 +166,7 @@
                                 </StackPanel>
                             </Grid>
                         </Button>
-                        <Button x:Name="NavCast" Style="{StaticResource NavRailButtonStyle}"
+                        <Button Style="{StaticResource NavRailButtonStyle}"
                                 Tag="Cast" Click="OnNavClick"
                                 AutomationProperties.Name="Cast">
                             <Grid>
@@ -180,7 +180,7 @@
                                 </StackPanel>
                             </Grid>
                         </Button>
-                        <Button x:Name="NavSettings" Style="{StaticResource NavRailButtonStyle}"
+                        <Button Style="{StaticResource NavRailButtonStyle}"
                                 Tag="Settings" Click="OnNavClick"
                                 AutomationProperties.Name="Settings">
                             <Grid>
@@ -194,7 +194,7 @@
                                 </StackPanel>
                             </Grid>
                         </Button>
-                        <Button x:Name="NavHelp" Style="{StaticResource NavRailButtonStyle}"
+                        <Button Style="{StaticResource NavRailButtonStyle}"
                                 Tag="Help" Click="OnNavClick"
                                 AutomationProperties.Name="Help and support">
                             <Grid>
@@ -693,11 +693,6 @@
                             <TextBlock Text="{x:Bind ViewModel.SessionSubtitle, Mode=OneWay}"
                                        FontSize="12" TextWrapping="Wrap"
                                        Foreground="{ThemeResource ShellTextSecondaryBrush}"/>
-                            <Button Content="Disconnect" Click="OnActionButtonClicked"
-                                    Style="{StaticResource GhostButtonStyle}"
-                                    HorizontalAlignment="Stretch"
-                                    IsEnabled="{x:Bind ViewModel.CanToggleCast, Mode=OneWay}"
-                                    Visibility="{x:Bind ViewModel.IsSessionActive, Mode=OneWay}"/>
                             <Button Content="Start casting" Click="OnActionButtonClicked"
                                     Style="{StaticResource PrimaryActionButtonStyle}"
                                     HorizontalAlignment="Stretch"
@@ -870,7 +865,7 @@
         </ContentControl>
 
         <!-- First-run card: shown until the user has seen the discovery explainer -->
-        <Grid x:Name="FirstRunOverlay" Background="{ThemeResource ShellScrimBrush}" Visibility="{x:Bind ViewModel.ShowFirstRun, Mode=OneWay}">
+        <Grid Background="{ThemeResource ShellScrimBrush}" Visibility="{x:Bind ViewModel.ShowFirstRun, Mode=OneWay}">
             <Border Style="{StaticResource ShellCardStyle}" CornerRadius="16" Padding="28"
                     MaxWidth="460" VerticalAlignment="Center" HorizontalAlignment="Center">
                 <StackPanel Spacing="12">

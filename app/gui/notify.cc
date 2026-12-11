@@ -1,5 +1,4 @@
 #include "notify.h"
-#include "castcore/logger.h"
 
 namespace castcore::gui {
 

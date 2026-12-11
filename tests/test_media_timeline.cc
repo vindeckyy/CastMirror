@@ -3,6 +3,7 @@
 #include "castcore/media_timeline.h"
 
 #include <chrono>
+#include <cmath>
 
 namespace {
 
@@ -74,4 +75,72 @@ TEST(MediaTimelineTest, AudioRtpTicksAreExactForOneHour) {
     const int64_t rtp = (stamp_us - origin_us) * 48000 / 1000000;
     EXPECT_EQ(rtp, frame * 480);
   }
+}
+
+// A retuned step must not move the next timestamp: the anchor is rebased so the
+// change is a rate change, not a discontinuity the receiver would hear as a
+// jump in playout time.
+TEST(MediaTimelineTest, RateRetuneKeepsTheNextTimestampAndStaysMonotonic) {
+  const auto t0 = T0();
+  MediaTimeline timeline;
+  timeline.Reset(t0, us(10000));
+
+  for (int i = 0; i < 100; ++i) {
+    timeline.Next();
+  }
+  const auto next_before = timeline.Peek();
+  timeline.SetStepNanoseconds(9999000);  // +100 ppm capture clock
+  EXPECT_EQ(timeline.Peek(), next_before);
+  EXPECT_EQ(timeline.step_nanoseconds(), 9999000);
+
+  auto previous = timeline.Next();
+  EXPECT_EQ(previous, next_before);
+  for (int i = 0; i < 1000; ++i) {
+    const auto now = timeline.Next();
+    EXPECT_GT(now, previous);
+    previous = now;
+  }
+}
+
+// The PulseAudio loop retunes every second and resets the timeline when the
+// stream stalls. Neither path may ever emit an equal or backwards timestamp.
+TEST(MediaTimelineTest, RepeatedRateChangesNeverStepBackwards) {
+  const auto t0 = T0();
+  MediaTimeline timeline;
+  timeline.Reset(t0, us(10000));
+
+  const int64_t steps[] = {9999000, 10001000, 9998000, 10002000};
+  auto previous = timeline.Next();
+  for (int i = 1; i <= 5000; ++i) {
+    if (i % 7 == 0) {
+      timeline.SetStepNanoseconds(steps[(i / 7) % 4]);
+    }
+    if (i % 500 == 0) {
+      timeline.Reset(previous, us(10000));
+    }
+    const auto now = timeline.Next();
+    EXPECT_GT(now, previous) << "backwards step at frame " << i;
+    previous = now;
+  }
+}
+
+// A fast card produces the same 480 samples in slightly less than 10 ms. The
+// timeline must follow the card: 10 000 frames at +100 ppm cover 99.990 s, not
+// 100 s, so audio does not accumulate a lag against the steady-clock-stamped
+// video.
+TEST(MediaTimelineTest, FastCaptureClockShortensTheStep) {
+  const auto t0 = T0();
+  MediaTimeline timeline;
+  timeline.Reset(t0, us(10000));
+  const int64_t step_ns = static_cast<int64_t>(std::llround(10000000.0 / 1.0001));
+  timeline.SetStepNanoseconds(step_ns);
+
+  timeline.Next();
+  for (int i = 0; i < 9999; ++i) {
+    timeline.Next();
+  }
+  const auto elapsed_us =
+      std::chrono::duration_cast<us>(timeline.Peek() - t0).count();
+  EXPECT_GE(elapsed_us, 99989000);
+  EXPECT_LE(elapsed_us, 99991000);
 }

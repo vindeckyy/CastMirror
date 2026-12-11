@@ -311,6 +311,12 @@ DeviceAuthResult DeviceAuth::VerifyDerCertificateChain(
   }
 
   STACK_OF(X509)* untrusted = sk_X509_new_null();
+  if (!untrusted) {
+    X509_free(leaf);
+    res.verified = false;
+    res.error_message = "Failed to allocate untrusted certificate chain";
+    return res;
+  }
   for (const auto& inter : intermediates_der) {
     if (inter.empty()) continue;
     const unsigned char* ip = inter.data();

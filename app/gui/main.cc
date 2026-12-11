@@ -4,7 +4,6 @@
 #include "i18n.h"
 #include "notify.h"
 #include "castcore/cast_engine.h"
-#include "castcore/logger.h"
 
 #include <memory>
 

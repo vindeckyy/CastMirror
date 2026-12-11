@@ -1,4 +1,5 @@
 #include "castcore/cast_engine.h"
+#include "castcore/video_encoder.h"
 #include "castcore/logger.h"
 #include <csignal>
 #include <filesystem>
@@ -149,6 +150,18 @@ void CastEngine::Shutdown() {
   }
   StopCasting();
   discovery_.Stop();
+  // StopCasting() posts the session's hardware encoder to the release worker,
+  // where freeing it costs ~250 ms. Wait for that here rather than letting it
+  // run while the process starts destroying statics.
+  DrainEncoderReleases();
+  // A failed cast leaves the shared machine at Failed so the UI can report the
+  // error, and CastSession::Stop() has no business clearing it while a newer
+  // session may own the machine. Once the engine is torn down, though, no
+  // session is left to own that state: the next Initialize() must present a
+  // fresh Idle engine, which is what the C API's init contract asserts.
+  if (state_machine_.GetState() != SessionState::kIdle) {
+    state_machine_.TransitionTo(SessionState::kIdle, "Engine shut down");
+  }
   ConfigStore::Instance().Save();
 }
 
@@ -297,7 +310,7 @@ bool CastEngine::StartCasting(const std::string& device_id, int display_id,
   cfg.audio_bitrate_bps = options.audio_bitrate_bps;
   cfg.silence_host_speakers = options.silence_host_speakers;
   cfg.adaptive_enabled = options.adaptive_enabled;
-  if (options.target_delay_ms > 0) {
+  if (ShouldPersistTargetDelayMs(options)) {
     cfg.target_delay_ms = options.target_delay_ms;
   }
   if (options.video_bitrate_kbps > 0) {
@@ -356,6 +369,10 @@ bool CastEngine::StartCasting(const std::string& device_id, const CaptureSource&
 }
 
 bool CastEngine::StartCastingLastDevice() {
+  return StartCastingLastDevice(SessionOverrides{});
+}
+
+bool CastEngine::StartCastingLastDevice(const SessionOverrides& overrides) {
   const auto& cfg = ConfigStore::Instance().Get();
   if (cfg.last_device_id.empty() && cfg.last_device_ip.empty()) {
     const std::string err = "No previous Cast device found in config.";
@@ -368,7 +385,7 @@ bool CastEngine::StartCastingLastDevice() {
   }
 
   std::string target = !cfg.last_device_id.empty() ? cfg.last_device_id : cfg.last_device_ip;
-  SessionOptions options = BuildSessionOptions(cfg);
+  SessionOptions options = BuildSessionOptions(cfg, overrides);
 
   // Rebuild the last capture source. For windows the persisted id is not
   // stable across restarts, so try to re-resolve by name; if not found, fall

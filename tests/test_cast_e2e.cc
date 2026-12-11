@@ -1370,6 +1370,32 @@ TEST(CastE2ETest, Vp8CodecAndStartCastingLastDeviceForwardOptions) {
   server.Stop();
 }
 
+// A stopped session owns no part of the shared StateMachine. CastEngine puts the
+// next session on the same one, so a late Stop() — the repeat call, or this
+// session's destructor running after the engine moved on — must not settle a
+// cast that is already streaming back to Idle.
+TEST(CastE2ETest, RepeatStopFromStoppedSessionLeavesNewerSessionAlone) {
+  StateMachine sm;
+  CastSession stale(sm);
+  stale.Stop();  // destroyed never having started a cast
+  ASSERT_EQ(sm.GetState(), SessionState::kIdle);
+
+  std::atomic<int> transitions{0};
+  sm.RegisterCallback(
+      [&](SessionState, SessionState, const std::string&) { transitions.fetch_add(1); });
+
+  // A newer session on the same machine, past the point where a repeat Stop()
+  // could still be this session's own cancelled Start().
+  ASSERT_TRUE(sm.TransitionTo(SessionState::kConnecting, "newer session"));
+  const int transitions_before = transitions.load();
+
+  stale.Stop();
+
+  EXPECT_EQ(sm.GetState(), SessionState::kConnecting)
+      << "a session whose Start() already returned settled the machine to Idle";
+  EXPECT_EQ(transitions.load(), transitions_before);
+}
+
 TEST(CastE2ETest, StopBeforeOrDuringStartNeverLeavesOrphanStreamingSession) {
   TestReceiverServer server;
   server.Start();

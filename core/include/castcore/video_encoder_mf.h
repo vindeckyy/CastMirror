@@ -61,8 +61,8 @@ class MediaFoundationVideoEncoder : public IVideoEncoder {
   // buffer cannot be created.
   bool EnsureOutputBuffer();
   // Refreshes the cached output stream info after configuration or a dynamic
-  // type change. Returns whether the MFT provides its own samples.
-  bool RefreshOutputStreamInfo();
+  // type change.
+  void RefreshOutputStreamInfo();
   // Drains the next available output sample into out_encoded_frame. Returns
   // false when no output was produced (input still being buffered). Only the
   // first available sample is taken: a low-latency encoder emits at most one
@@ -85,7 +85,6 @@ class MediaFoundationVideoEncoder : public IVideoEncoder {
 
   VideoEncoderConfig config_;
   uint32_t next_frame_id_ = 0;
-  uint32_t last_key_frame_id_ = 0;
   std::atomic<bool> force_keyframe_{false};
   std::chrono::steady_clock::time_point rtp_clock_origin_{};
   bool rtp_clock_origin_set_ = false;
@@ -93,6 +92,9 @@ class MediaFoundationVideoEncoder : public IVideoEncoder {
 
 #if defined(_WIN32)
   Microsoft::WRL::ComPtr<IMFTransform> mft_;
+  // The activation object mft_ came from, kept so Cleanup() can call the
+  // ShutdownObject() that MF requires to pair with ActivateObject().
+  Microsoft::WRL::ComPtr<IMFActivate> activate_;
   Microsoft::WRL::ComPtr<ICodecAPI> codec_api_;
   DWORD input_stream_id_ = 0;
   DWORD output_stream_id_ = 0;

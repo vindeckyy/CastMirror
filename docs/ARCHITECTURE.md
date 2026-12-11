@@ -145,14 +145,14 @@ flowchart LR
   3. `GpuProcessor` (`libswscale`, BT.709 limited range) fit-inside letterboxes into even target dimensions (16/128/128 black bars) directly into `AVFrame` or locked Media Foundation input planes (`NV12` or `YUV420P`).
   4. `IVideoEncoder` encodes with 0 B-frames and low-delay tuning → `FrameCrypto` (AES-128-CTR) → `RtpPacketizer` (19-byte base header + optional 4-byte delay ext) → `CastTransport` (paced UDP).
 - **Video zero-copy path (Linux Wayland + VAAPI):** When `PipeWirePortalCapture` negotiates `SPA_VIDEO_FORMAT_NV12` over `SPA_DATA_DmaBuf`, `FFmpegVideoEncoder` imports the prime `fd` (`AV_PIX_FMT_DRM_PRIME` + `av_hwframe_map` into `AV_HWDEVICE_TYPE_VAAPI`) with 0 CPU pixel copies.
-- **Audio path:** `PulseAudioCapture` (Linux `libpulse` default sink monitor, driven by `MediaTimeline` fixed-step 10 ms timestamps; optional host sink mute restored on Stop) or `WasapiAudioCapture` (Windows render loopback or `VAD\Process_Loopback` per-process capture via `audio_sessions.cc`, using `win_time.cc` QPC timestamps) → 48 kHz stereo S16LE 10 ms frames → `OpusAudioEncoder` (`OPUS_APPLICATION_RESTRICTED_LOWDELAY`) → `FrameCrypto` → `RtpPacketizer` → `CastTransport`.
+- **Audio path:** `PulseAudioCapture` (Linux `libpulse` default sink monitor, driven by a retunable `MediaTimeline` whose step follows the sink's measured sample clock so long sessions cannot drift against video; optional host sink mute restored on Stop) or `WasapiAudioCapture` (Windows render loopback or `VAD\Process_Loopback` per-process capture via `audio_sessions.cc`, using `win_time.cc` QPC timestamps) → 48 kHz stereo S16LE 10 ms frames → `OpusAudioEncoder` (`OPUS_APPLICATION_RESTRICTED_LOWDELAY`) → `FrameCrypto` → `RtpPacketizer` → `CastTransport`.
 
 ### Threading model
 
 - **Discovery thread (`DeviceDiscovery::DiscoveryLoop`)** + optional bounded **`ProbeLocalSubnets`** thread (`std::async` batches of 32 hosts).
 - **Channel threads (`CastChannel::ReceiveLoop`, `CastChannel::HeartbeatLoop`)** per active session.
 - **Capture worker threads:** display capture thread (`X11DisplayCapture`, `PipeWirePortalCapture` `pw_main_loop`, or `DisplayCaptureWgc` `CaptureLoop`/`WindowCaptureLoop`) and audio capture thread (`PulseAudioCapture` or `WasapiAudioCapture`).
-- **Session encode & adaptation threads (`CastSession::VideoEncodeLoop`, `CastSession::AdaptationLoop`):** `VideoEncodeLoop` pulls from `pending_video_frame_` (initializes COM MTA on Windows); `AdaptationLoop` runs every 500 ms for reconnect pacing, video/audio stall recovery, silence keepalive, audio restart retries, stats logging, and `AdaptiveController` steps.
+- **Session encode & adaptation threads (`CastSession::VideoEncodeLoop`, `CastSession::AdaptationLoop`):** `VideoEncodeLoop` pulls from `pending_video_frame_` (initializes COM MTA on Windows); `AdaptationLoop` runs every 500 ms for reconnect pacing, video/audio stall recovery, silence keepalive, audio restart retries, stats logging, local encode-pressure sampling (p90 pipeline time vs frame budget, capture-drop ratio), and `AdaptiveController` steps.
 - **Transport receive thread (`CastTransport::ReceiveLoop`):** polls UDP socket for incoming RTCP feedback, triggers immediate NACK retransmissions, and forwards PLI/feedback callbacks.
 
 ### Complete `castcore` module inventory (`core/include/castcore/` & `core/src/`)
@@ -190,7 +190,8 @@ flowchart LR
 | `video_encoder_mf.h/.cc` | `MediaFoundationVideoEncoder` (hardware-only `MFT_ENUM_FLAG_HARDWARE` H.264 MFT, async/sync event pumping, reusable buffers, SPS/PPS sequence header capture). |
 | `adaptive_controller.h/.cc` | 8-rung ladder (`4K60` down to `540p30`), EWMA RTT/jitter, RTT-trend detector, congestion stability cap, 150–400 ms playout delay adaptation. |
 | `session_recovery.h/.cc` | Thread-safe recovery window tracker (default 30 s, configurable 10–600 s); reconnect backoff (1/2/4/8 s) executes in `CastSession::AdaptationLoop`. |
-| `media_timeline.h` | Header-only fixed-step timeline (`MediaTimeline`) used by `PulseAudioCapture` to prevent jitter/silence drift. |
+| `media_timeline.h` | Header-only timeline (`MediaTimeline`) used by `PulseAudioCapture`: fixed step, ratcheted monotonically, retunable at runtime so the audio clock follows the sound card. |
+| `audio_rate_tracker.h` | Fits the PulseAudio sample-clock rate against `steady_clock` (least squares over a 25 s window, stall-rejecting) and reports ppm for `MediaTimeline` retuning. |
 | `config.h/.cc` | `AppConfig` (schema v3), `DeviceProfile`, `SessionOverrides`, `BuildSessionOptions`, strict `ConfigRead*` getters, atomic `.tmp`/`.bak` persistence, `CASTMIRROR_CONFIG_DIR`. |
 | `logger.h/.cc` | `Logger`: console, rotating `castmirror.log` (8 MiB `.old` + IPv4 redaction), per-session `castmirror-session.log`, `castmirror.ndjson` via `CASTMIRROR_VERBOSE_JSON=1`. |
 | `net_platform.h/.cc` | `EnsureSocketInit`, `EnumerateIPv4Interfaces`, `LocalIpForTarget`, `SocketErrorString`, `SocketLastError`, `SocketErrorIsTransient`, `CloseSocket`. |
@@ -338,7 +339,7 @@ Classification uses lowercased mDNS `md` substring matching (`CapabilityModel::E
 
 ## 14. Testing strategy
 
-- **Native C++ Unit & E2E (`tests/`):** Google Test (`castmirror_tests`, <!-- testcount -->272<!-- /testcount --> `TEST`/`TEST_F`/`TEST_P` macros across 31 files in `tests/CMakeLists.txt`; 255 registered CTest cases on Linux, 254 pass + 1 Windows-only skipped).
+- **Native C++ Unit & E2E (`tests/`):** Google Test (`castmirror_tests`, <!-- testcount -->288<!-- /testcount --> `TEST`/`TEST_F`/`TEST_P` macros across 32 files in `tests/CMakeLists.txt`; the platform-applicable subset is registered with CTest — 272 cases on Linux, with display- and platform-specific cases reporting as skipped when their environment is absent).
 - **WinUI .NET Unit Tests (`tests/winui/`):** xUnit (`CastMirror.Tests.csproj` — `LocalizationTests.cs` & `ServiceTests.cs`) verifying XAML/C#/TSV translation key parity across `de`/`es`/`fr`, `CastCoreBridge` ABI v3 layout/marshaling, `SettingsService`, `DiagnosticsService`, `CrashHandler`, and `UpdateService`.
 - **libFuzzer Harnesses (`tests/fuzz/`):** `fuzz_rtcp_parser` and `fuzz_mdns_parser` built with Clang (`-DCASTMIRROR_BUILD_FUZZERS=ON`).
 - **Sanitizers & Coverage (CI):** Ubuntu ASan+UBSan, Ubuntu TSan (`tests/tsan_suppressions.txt`), Windows Clang UBSan trap mode (`scripts/run_ubsan.ps1`), and `gcovr` coverage (≥55% line threshold on `core/`).

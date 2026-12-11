@@ -14,6 +14,10 @@ namespace CastMirror.Services
     {
         public static bool IsSupported { get; private set; }
 
+        // Tracked apart from IsSupported: a failed Register() must still be able
+        // to unhook the handler that was added before it.
+        private static bool _subscribed;
+
         /// <summary>
         /// Raised when the user clicks a toast. The argument is the raw
         /// activation argument string (e.g. "tag=cast-failed"), so callers can
@@ -27,7 +31,11 @@ namespace CastMirror.Services
             {
                 // Without this the toast is shown but clicking it does nothing:
                 // no window is brought forward and no action runs.
-                AppNotificationManager.Default.NotificationInvoked += OnNotificationInvoked;
+                if (!_subscribed)
+                {
+                    AppNotificationManager.Default.NotificationInvoked += OnNotificationInvoked;
+                    _subscribed = true;
+                }
                 AppNotificationManager.Default.Register();
                 IsSupported = true;
             }
@@ -40,11 +48,16 @@ namespace CastMirror.Services
 
         public static void Shutdown()
         {
-            if (!IsSupported) return;
             try
             {
-                AppNotificationManager.Default.NotificationInvoked -= OnNotificationInvoked;
-                AppNotificationManager.Default.Unregister();
+                if (_subscribed)
+                {
+                    AppNotificationManager.Default.NotificationInvoked -= OnNotificationInvoked;
+                    _subscribed = false;
+                }
+                // Nothing was registered if Initialize threw, so there is nothing
+                // to unregister.
+                if (IsSupported) AppNotificationManager.Default.Unregister();
             }
             catch (Exception ex)
             {

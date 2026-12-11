@@ -4,7 +4,6 @@
 #include "help_copy.h"
 #include "castcore/cast_engine.h"
 #include "castcore/config.h"
-#include "castcore/logger.h"
 #include <sstream>
 #include <iomanip>
 #include <chrono>

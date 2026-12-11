@@ -120,8 +120,6 @@ namespace CastMirror.Services
         public byte[] HealthHintUtf8;
 
         public string EncoderName => NativeText.Decode(EncoderNameUtf8);
-        public string CaptureBackend => NativeText.Decode(CaptureBackendUtf8);
-        public string DisplayName => NativeText.Decode(DisplayNameUtf8);
         public string HealthHint => NativeText.Decode(HealthHintUtf8);
     }
 
@@ -158,7 +156,6 @@ namespace CastMirror.Services
         public bool Visible;
 
         public string Title => NativeText.Decode(TitleUtf8);
-        public string AppClass => NativeText.Decode(AppClassUtf8);
     }
 
     // Native callbacks hand over NUL-terminated UTF-8 as a borrowed pointer, so
@@ -169,13 +166,6 @@ namespace CastMirror.Services
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     public delegate void DevicesCallback(int count, IntPtr userData);
-
-    // [In] is load-bearing: without it a non-blittable ref value type defaults
-    // to [In, Out] and the marshaller copies the whole 512-byte struct (plus the
-    // three UTF-8 buffers) BACK into the native buffer after every tick. The core
-    // passes a writable stack local today, but a const in .rdata would fault.
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    public delegate void StatsCallback([In] ref CastMirrorStreamStats stats, IntPtr userData);
 
     // level is a castcore::LogLevel ordinal (0 Debug .. 4 Fatal).
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -357,9 +347,6 @@ namespace CastMirror.Services
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void castmirror_set_devices_callback(DevicesCallback cb, IntPtr userData);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern void castmirror_set_stats_callback(StatsCallback cb, IntPtr userData);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void castmirror_set_log_callback(LogCallback cb, IntPtr userData);

@@ -153,7 +153,7 @@ TEST(EncoderTest, VideoEncoderNameIsNonEmpty) {
   ASSERT_TRUE(encoder->Initialize(cfg));
   std::string name = encoder->EncoderName();
   EXPECT_TRUE(name == "libx264" || name == "libopenh264" || name == "h264_vaapi" ||
-              name == "mf_h264_hw" || name == "mf_h264_sw");
+              name == "h264_nvenc" || name == "mf_h264_hw" || name == "mf_h264_sw");
 }
 
 // The Media Foundation backend reuses one input media buffer and one input
@@ -722,4 +722,40 @@ TEST(EncoderTest, VideoEncoderClampsPreOriginTimestampAndFirstRefId) {
   EXPECT_EQ(ef.referenced_frame_id, 0u);
 
   unsetenv("CASTMIRROR_FORCE_SOFTWARE_ENCODE");
+}
+
+// An odd requested width is legal input (cast_session rounds it, but the encoder
+// is a public API), and the codec only opens even. The converter used to be
+// initialized for the odd width while the AVFrame kept the even one, so at 641
+// the Y-plane stride (640) failed GpuProcessor's "stride >= dst_width" gate and
+// every single frame was dropped: 0 packets out of 3, silent black screen.
+TEST(EncoderTest, OddRequestedWidthStillProducesFrames) {
+  VideoEncoderConfig cfg;
+  cfg.width = 641;
+  cfg.height = 481;
+  cfg.framerate = 30;
+  cfg.bitrate_kbps = 1000;
+  cfg.codec = VideoCodec::kH264;
+
+  auto encoder = VideoEncoderFactory::Create(VideoCodec::kH264);
+  ASSERT_NE(encoder, nullptr);
+  ASSERT_TRUE(encoder->Initialize(cfg));
+
+  CapturedVideoFrame frame;
+  frame.width = 641;
+  frame.height = 481;
+  frame.stride = frame.width * 4;
+  frame.data.assign(static_cast<size_t>(frame.stride) * frame.height, 0x40);
+  frame.timestamp = std::chrono::steady_clock::now();
+
+  bool produced = false;
+  for (int i = 0; i < 8 && !produced; ++i) {
+    frame.timestamp += std::chrono::milliseconds(33);
+    EncodedFrame ef;
+    if (encoder->Encode(frame, ef)) {
+      EXPECT_GT(ef.data.size(), 0u);
+      produced = true;
+    }
+  }
+  EXPECT_TRUE(produced) << "odd width must encode at the rounded-down even size, not drop every frame";
 }

@@ -13,7 +13,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <sstream>
-#include <iomanip>
 #include <algorithm>
 
 namespace castcore::gui {
@@ -26,7 +25,7 @@ int AudioBitrateToComboIndex(uint32_t bps) {
   for (int i = 0; i < 5; ++i) {
     if (kAudioBitrateChoices[i] == bps) return i;
   }
-  return 3;  // 192 kbps default
+  return -1;  // Unlisted value: show nothing rather than a bitrate that is not in use.
 }
 
 uint32_t AudioBitrateFromComboIndex(int idx) {
@@ -63,7 +62,7 @@ void SettingsTab::BuildUi() {
 
   // 1. Picture & encoding
   AdwPreferencesGroup* pic_group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-  adw_preferences_group_set_title(pic_group, "Picture &amp; encoding");
+  adw_preferences_group_set_title(pic_group, "Picture & encoding");
   adw_preferences_page_add(page, pic_group);
 
   // Video bitrate cap
@@ -127,13 +126,15 @@ void SettingsTab::BuildUi() {
   adw_action_row_set_subtitle(ADW_ACTION_ROW(audio_quality_row_), copy::kAudioQualityHelp);
   adw_combo_row_set_model(ADW_COMBO_ROW(audio_quality_row_), G_LIST_MODEL(string_list));
   g_object_unref(string_list);
+  const int audio_idx = AudioBitrateToComboIndex(cfg.audio_bitrate_bps);
   adw_combo_row_set_selected(ADW_COMBO_ROW(audio_quality_row_),
-                             AudioBitrateToComboIndex(cfg.audio_bitrate_bps));
+                             audio_idx < 0 ? GTK_INVALID_LIST_POSITION
+                                           : static_cast<guint>(audio_idx));
   adw_preferences_group_add(audio_group, audio_quality_row_);
 
   // 3. Latency & buffering
   AdwPreferencesGroup* lat_group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-  adw_preferences_group_set_title(lat_group, "Latency &amp; buffering");
+  adw_preferences_group_set_title(lat_group, "Latency & buffering");
   adw_preferences_page_add(page, lat_group);
 
   // Target delay
@@ -293,7 +294,7 @@ void SettingsTab::BuildUi() {
 
   // 8. Diagnostics & Health
   AdwPreferencesGroup* diag_group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
-  adw_preferences_group_set_title(diag_group, "Diagnostics &amp; health");
+  adw_preferences_group_set_title(diag_group, "Diagnostics & health");
   adw_preferences_page_add(page, diag_group);
 
   GtkWidget* diag_row = adw_action_row_new();
@@ -357,6 +358,9 @@ void SettingsTab::BuildUi() {
           if (tab->app_ && tab->app_->GetCastTab()) {
             tab->app_->GetCastTab()->SaveSelectedDeviceProfile();
             ConfigStore::Instance().Save();
+            // The Cast tab's "Holds at" note reads the persisted preset, not the
+            // pending value, so it only catches up once this save has landed.
+            tab->app_->GetCastTab()->SyncInlineBitrate(kbps);
           }
           return G_SOURCE_REMOVE;
         },
@@ -548,6 +552,14 @@ void SettingsTab::BuildUi() {
                               ? self->app_->GetCastTab()->GetSelectedDeviceName()
                               : std::string());
       } else {
+        // DestroyIndicator() joins the tray's cast-last worker, which blocks
+        // inside StartCastingLastDevice() for the whole connect/negotiate
+        // (StartCasting is not cancellable from a join). Abort that attempt
+        // first, as GuiApp::Shutdown does; an established stream keeps running.
+        const SessionState st = CastEngine::Instance().GetState();
+        if (st == SessionState::kConnecting || st == SessionState::kNegotiating) {
+          CastEngine::Instance().StopCasting();
+        }
         tray->DestroyIndicator();
       }
     }

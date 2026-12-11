@@ -114,9 +114,9 @@ WgcWindowSource::WgcWindowSource(std::unique_ptr<Impl> impl) : impl_(std::move(i
 WgcWindowSource::~WgcWindowSource() = default;
 
 std::chrono::steady_clock::time_point ResolveContentInstant(
-    int64_t system_relative_ticks, std::chrono::steady_clock::time_point* prev, bool* have_prev) {
-  if (system_relative_ticks > 0) {
-    *prev = QpcTicksToSteadyClock(static_cast<uint64_t>(system_relative_ticks));
+    int64_t system_relative_100ns, std::chrono::steady_clock::time_point* prev, bool* have_prev) {
+  if (system_relative_100ns > 0) {
+    *prev = SystemRelativeTimeToSteadyClock(system_relative_100ns);
     *have_prev = true;
     return *prev;
   }
@@ -209,11 +209,25 @@ std::unique_ptr<WgcWindowSource> WgcWindowSource::Create(HWND hwnd) {
   return std::unique_ptr<WgcWindowSource>(new WgcWindowSource(std::move(impl)));
 }
 
-bool WgcWindowSource::TryGetFrame(CapturedVideoFrame* out) {
+WgcWindowSource::FrameResult WgcWindowSource::TryGetFrame(CapturedVideoFrame* out) {
   Impl& s = *impl_;
+  // A hard failure is reported as such instead of being folded into "nothing
+  // new": the caller re-sends the last frame on kNoFrame, so a dead pool would
+  // leave a frozen picture that looks healthy to the session. Logged here
+  // because the caller stops at the first one.
+  const auto failed = [](const char* what, HRESULT hr) {
+    LOG_WARN << "WGC: " << what << ": hr=0x" << std::hex << hr << std::dec
+             << "; window capture cannot continue";
+    return FrameResult::kFailed;
+  };
+
   ComPtr<Capture::IDirect3D11CaptureFrame> frame;
-  if (FAILED(s.pool->TryGetNextFrame(&frame)) || !frame) return false;
+  HRESULT hr = s.pool->TryGetNextFrame(&frame);
+  if (FAILED(hr)) return failed("frame pool lost", hr);
+  if (!frame) return FrameResult::kNoFrame;
   // Several frames may be queued if the caller was slow; only the newest matters.
+  // A failure here still leaves the frame already held usable, and the next call
+  // reports the pool as lost.
   for (;;) {
     ComPtr<Capture::IDirect3D11CaptureFrame> newer;
     if (FAILED(s.pool->TryGetNextFrame(&newer)) || !newer) break;
@@ -228,16 +242,21 @@ bool WgcWindowSource::TryGetFrame(CapturedVideoFrame* out) {
   const auto content_ts = ResolveContentInstant(ticks, &s.present_ts, &s.have_present_ts);
 
   ABI::Windows::Graphics::SizeInt32 content{};
-  if (FAILED(frame->get_ContentSize(&content)) || content.Width < 2 || content.Height < 2)
-    return false;
+  hr = frame->get_ContentSize(&content);
+  if (FAILED(hr)) return failed("frame has no content size", hr);
+  // A window resized down to nothing has no picture to deliver this tick; the
+  // pacer legitimately re-sends the last frame until it is big enough again.
+  if (content.Width < 2 || content.Height < 2) return FrameResult::kNoFrame;
 
   ComPtr<D3D::IDirect3DSurface> surface;
   ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
   ComPtr<ID3D11Texture2D> texture;
-  if (FAILED(frame->get_Surface(&surface)) || FAILED(surface.As(&access)) ||
-      FAILED(access->GetInterface(IID_PPV_ARGS(&texture)))) {
-    return false;
-  }
+  hr = frame->get_Surface(&surface);
+  if (FAILED(hr)) return failed("frame has no surface", hr);
+  hr = surface.As(&access);
+  if (FAILED(hr)) return failed("frame surface is not a D3D11 surface", hr);
+  hr = access->GetInterface(IID_PPV_ARGS(&texture));
+  if (FAILED(hr)) return failed("frame surface has no texture", hr);
   D3D11_TEXTURE2D_DESC desc{};
   texture->GetDesc(&desc);
 
@@ -248,7 +267,8 @@ bool WgcWindowSource::TryGetFrame(CapturedVideoFrame* out) {
     staging_desc.MiscFlags = 0;
     staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     s.staging.Reset();
-    if (FAILED(s.device->CreateTexture2D(&staging_desc, nullptr, &s.staging))) return false;
+    hr = s.device->CreateTexture2D(&staging_desc, nullptr, &s.staging);
+    if (FAILED(hr)) return failed("could not create a staging texture", hr);
     s.staging_w = desc.Width;
     s.staging_h = desc.Height;
   }
@@ -260,12 +280,21 @@ bool WgcWindowSource::TryGetFrame(CapturedVideoFrame* out) {
   const int height = static_cast<int>(std::min<UINT>(content.Height, desc.Height)) & ~1;
   bool ok = false;
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (width > 0 && height > 0 &&
-      SUCCEEDED(s.context->Map(s.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+  if (width > 0 && height > 0) {
+    const HRESULT map_hr = s.context->Map(s.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    // A failed map (device removed or reset) means there are no pixels at all,
+    // which is not the same as "the window has not changed".
+    if (FAILED(map_hr)) return failed("could not read the captured frame", map_hr);
     out->width = width;
     out->height = height;
     out->stride = width * 4;
-    out->data.resize(static_cast<size_t>(out->stride) * height);
+    // The row conversion below overwrites every byte, so only a wrong-sized
+    // buffer is reallocated. The caller hands back the pacer's superseded frame,
+    // which is already the right size in the steady state; resizing it anyway
+    // meant allocating and zero-filling a full BGRA frame per captured frame
+    // (8.3 MB at 1080p) only to overwrite all of it.
+    const size_t needed = static_cast<size_t>(out->stride) * height;
+    if (out->data.size() != needed) out->data.resize(needed);
     out->timestamp = content_ts;
     out->source_lost = false;
     ok = ConvertToBgra8(static_cast<const uint8_t*>(mapped.pData),
@@ -279,13 +308,20 @@ bool WgcWindowSource::TryGetFrame(CapturedVideoFrame* out) {
   }
 
   // The window was resized: the pool must be rebuilt at the new size or later
-  // frames arrive scaled into the old one.
+  // frames arrive scaled into the old one. pool_size advances only on success,
+  // so a failed recreate is retried on the next frame instead of being latched.
   if (content.Width != s.pool_size.Width || content.Height != s.pool_size.Height) {
-    s.pool_size = content;
-    s.pool->Recreate(
+    const HRESULT resize_hr = s.pool->Recreate(
         s.winrt_device.Get(), DX::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, content);
+    if (SUCCEEDED(resize_hr)) {
+      s.pool_size = content;
+    } else {
+      LOG_WARN << "WGC: frame pool resize failed: hr=0x" << std::hex << resize_hr << std::dec;
+    }
   }
-  return ok;
+  // Unreachable in practice (the destination pitch always matches the width), and
+  // a failure here is a bad frame, not a dead capture.
+  return ok ? FrameResult::kFrame : FrameResult::kNoFrame;
 }
 
 }  // namespace castcore

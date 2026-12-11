@@ -78,6 +78,22 @@ void AppendSrvRecord(std::vector<uint8_t>& b, const std::string& name, uint16_t 
   b.push_back(0x00);
 }
 
+// TYPE TXT (16) with TTL 0: a DNS-SD goodbye, the responder retiring the record.
+void AppendGoodbyeTxtRecord(std::vector<uint8_t>& b, const std::string& name,
+                            const std::vector<std::string>& strings) {
+  AppendName(b, name);
+  AppendU16(b, 16);
+  AppendU16(b, 0x8001);
+  AppendU32(b, 0);
+  std::vector<uint8_t> rdata;
+  for (const auto& s : strings) {
+    rdata.push_back(static_cast<uint8_t>(s.size()));
+    rdata.insert(rdata.end(), s.begin(), s.end());
+  }
+  AppendU16(b, static_cast<uint16_t>(rdata.size()));
+  b.insert(b.end(), rdata.begin(), rdata.end());
+}
+
 std::vector<uint8_t> MdnsHeader(uint16_t qd, uint16_t an, uint16_t ns, uint16_t ar) {
   std::vector<uint8_t> b;
   AppendU16(b, 0);  // ID
@@ -194,6 +210,20 @@ TEST(DeviceDiscoveryTest, ParseFromMdnsDataNameFallsBackToChromecastIp) {
 TEST(DeviceDiscoveryTest, ParseFromMdnsDataMalformedCaFallsBackToDefaults) {
   CastDevice dev = DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=not-a-number"});
   EXPECT_EQ(dev.capabilities, kDefaultCaps);
+}
+
+// std::stoul accepts a leading '-' (wrapping to ULONG_MAX without throwing) and
+// stops at the first non-digit, so "ca=-1" used to store 0xFFFFFFFF - every
+// capability flag set, including the multizone one. Only decimal digits in
+// range are a capabilities mask.
+TEST(DeviceDiscoveryTest, ParseFromMdnsDataRejectsNonDecimalCapabilities) {
+  EXPECT_EQ(DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=-1"}).capabilities,
+            kDefaultCaps);
+  EXPECT_EQ(DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=5x"}).capabilities,
+            kDefaultCaps);
+  EXPECT_EQ(DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=4294967296"}).capabilities,
+            kDefaultCaps);
+  EXPECT_EQ(DeviceDiscovery::ParseFromMdnsData("", "10.0.0.9", 8009, {"ca=37"}).capabilities, 37u);
 }
 
 TEST(DeviceDiscoveryTest, ParseFromMdnsDataStatusOnlyConsidersExactOne) {
@@ -526,6 +556,61 @@ TEST(DeviceDiscoveryTest, RemoveDeviceClearsMdnsTracking) {
   EXPECT_EQ(discovery.ExpireStaleDevices(now + std::chrono::minutes(11), std::chrono::minutes(10)),
             0u);
   EXPECT_EQ(discovery.GetDevices().size(), 1u);
+}
+
+// Endpoint identity is the id, or (address, port) - never the address alone.
+// Two endpoints on one host (the E2E suite's loopback devices, or a manual
+// entry next to a discovered one) used to merge into a single row, and the
+// second id was discarded, so FindDeviceById could not resolve it and the cast
+// failed with "Target device not found".
+TEST(DeviceDiscoveryTest, SameIpDifferentPortKeepsBothDevicesResolvable) {
+  DeviceDiscovery discovery;
+  CastDevice first = MakeTestDevice("test-e2e-one-device", "One", "127.0.0.1");
+  first.port = 19001;
+  CastDevice second = MakeTestDevice("test-e2e-two-device", "Two", "127.0.0.1");
+  second.port = 19002;
+
+  discovery.AddOrUpdateDevice(first);
+  discovery.AddOrUpdateDevice(second);
+
+  ASSERT_EQ(discovery.GetDevices().size(), 2u);
+  ASSERT_TRUE(discovery.FindDeviceById("test-e2e-one-device").has_value());
+  auto found = discovery.FindDeviceById("test-e2e-two-device");
+  ASSERT_TRUE(found.has_value());
+  EXPECT_EQ(found->port, 19002);
+
+  // A re-announcement of the second must not fold into the first row.
+  second.name = "Two renamed";
+  discovery.AddOrUpdateDevice(second);
+  ASSERT_EQ(discovery.GetDevices().size(), 2u);
+  ASSERT_TRUE(discovery.FindDeviceById("test-e2e-one-device").has_value());
+  ASSERT_TRUE(discovery.FindDeviceById("test-e2e-two-device").has_value());
+}
+
+// A goodbye that carries only the friendly name (no TXT id) has to retire the
+// row this manager tracks over mDNS, not a manual entry that shares the host.
+// Matching any row on the address alone picked the manual one, found it
+// untracked, and returned - leaving the real device listed for ten minutes.
+TEST(DeviceDiscoveryTest, GoodbyeWithoutIdDropsTheTrackedRowNotAManualOne) {
+  DeviceDiscovery discovery;
+  std::vector<uint8_t> announce = MdnsHeader(0, 2, 0, 0);
+  AppendSrvRecord(announce, kInstance, 8009);
+  AppendTxtRecord(announce, kInstance, {"id=uuid-goodbye", "fn=TV"});
+  discovery.ProcessMdnsResponse(announce.data(), announce.size(), "127.0.0.1");
+  ASSERT_EQ(discovery.GetDevices().size(), 1u);
+
+  CastDevice manual = MakeTestDevice("manual-19004", "Manual TV", "127.0.0.1");
+  manual.port = 19004;
+  discovery.AddOrUpdateDevice(manual);
+  ASSERT_EQ(discovery.GetDevices().size(), 2u);
+
+  std::vector<uint8_t> goodbye = MdnsHeader(0, 1, 0, 0);
+  AppendGoodbyeTxtRecord(goodbye, kInstance, {"fn=TV"});
+  discovery.ProcessMdnsResponse(goodbye.data(), goodbye.size(), "127.0.0.1");
+
+  auto left = discovery.GetDevices();
+  ASSERT_EQ(left.size(), 1u);
+  EXPECT_EQ(left.front().id, "manual-19004");
 }
 
 TEST(DeviceDiscoveryTest, TriggerScanAndStopJoinThreadsCleanly) {

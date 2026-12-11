@@ -2,10 +2,34 @@
 #define CASTCORE_THREAD_UTIL_H_
 
 #include "castcore/logger.h"
+#include <cerrno>
+#include <cstdint>
 #include <thread>
 #include <chrono>
 
+#if defined(__linux__)
+#include <ctime>
+#endif
+
 namespace castcore {
+
+// Sleeps to an absolute steady-clock deadline. On Linux steady_clock is
+// CLOCK_MONOTONIC, so clock_nanosleep with TIMER_ABSTIME is exact: no relative
+// sleep drift, no wakeup rounding, and a system-clock step cannot move it.
+// Elsewhere falls back to the standard absolute sleep.
+inline void SleepUntilDeadline(std::chrono::steady_clock::time_point deadline) {
+#if defined(__linux__)
+  const int64_t ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count();
+  timespec ts{};
+  ts.tv_sec = static_cast<time_t>(ns / 1000000000LL);
+  ts.tv_nsec = static_cast<long>(ns % 1000000000LL);
+  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+  }
+#else
+  std::this_thread::sleep_until(deadline);
+#endif
+}
 
 // Join a worker after Stop() has already interrupted it (CV notify, Pulse
 // wakeup, UDP shutdown). timeout_ms is a reporting budget only: a join can't
@@ -35,27 +59,6 @@ inline void JoinOrDetach(std::thread& t, int timeout_ms, const char* name) {
     LOG_INFO << "JoinOrDetach \"" << name << "\" took " << elapsed_ms << "ms";
   }
 }
-
-// Phase 0.5: measure elapsed time of a scope and warn if exceeds budget.
-// Used to verify Stop <= 500ms contract (StopMediaPipeline >400ms triggers WARN).
-struct StopBudgetTimer {
-  explicit StopBudgetTimer(const char* label, long warn_threshold_ms = 400)
-      : label_(label), warn_ms_(warn_threshold_ms), start_(std::chrono::steady_clock::now()) {}
-  ~StopBudgetTimer() {
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now() - start_)
-                       .count();
-    if (elapsed > warn_ms_) {
-      LOG_WARN << label_ << " exceeded " << warn_ms_ << "ms budget: " << elapsed
-               << "ms (Stop contract <=500ms)";
-    } else {
-      LOG_INFO << label_ << " completed in " << elapsed << "ms";
-    }
-  }
-  const char* label_;
-  long warn_ms_;
-  std::chrono::steady_clock::time_point start_;
-};
 
 }  // namespace castcore
 

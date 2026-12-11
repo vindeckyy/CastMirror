@@ -112,14 +112,20 @@ namespace CastMirror.ViewModels
 
         private void OnLog(int level, IntPtr message, IntPtr userData)
         {
+            // The engine hands the callback the whole formatted line, not the bare
+            // message; parse it the same way SeedFromDisk does so a live row does
+            // not repeat the timestamp and level that Display already adds.
+            // UTF-8: device names and window titles in engine logs are UTF-8,
+            // so decoding them as ANSI would mangle every non-ASCII name.
+            string raw = Marshal.PtrToStringUTF8(message) ?? string.Empty;
+            var match = LogLine.Match(raw);
+            _ = DateTime.TryParse(match.Groups["ts"].Value, out DateTime when);
             var entry = new LogEntry
             {
-                Timestamp = DateTime.Now,
+                Timestamp = match.Success && when != default ? when : DateTime.Now,
                 Level = level,
                 LevelName = level >= 0 && level < LevelNames.Length ? LevelNames[level] : "LOG",
-                // UTF-8: device names and window titles in engine logs are UTF-8,
-                // so decoding them as ANSI would mangle every non-ASCII name.
-                Message = Marshal.PtrToStringUTF8(message) ?? string.Empty
+                Message = match.Success ? match.Groups["msg"].Value : raw
             };
 
             void Add()

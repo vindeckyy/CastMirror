@@ -241,7 +241,7 @@ namespace CastMirror.Services
         /// <summary>An app that currently has an audio session.</summary>
         public sealed record AudioApp(int Pid, string Name, string Title);
 
-        /// <summary>Apps that have an audio session on the default playback device, sorted by title.</summary>
+        /// <summary>Apps that have an audio session on the default playback device, in engine order.</summary>
         public static System.Collections.Generic.IReadOnlyList<AudioApp> GetAudioApps()
         {
             var apps = new System.Collections.Generic.List<AudioApp>();

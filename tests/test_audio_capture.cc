@@ -326,3 +326,40 @@ TEST(AudioCaptureTest, SyntheticClampsTinySampleRateSafely) {
   EXPECT_GE(frames.front().sample_rate, 100);
   EXPECT_GE(frames.front().samples_per_channel, 1);
 }
+#if !defined(_WIN32)
+// Smoke test for the real PulseAudio backend: it must deliver 10 ms stereo
+// frames with a strictly advancing timeline, and stop cleanly. A machine with
+// no sound server skips. Host speakers are left untouched.
+TEST(AudioCaptureTest, PulseCaptureDeliversTenMillisecondFramesAndStops) {
+  auto capture = AudioCaptureFactory::Create();
+  ASSERT_NE(capture, nullptr);
+  std::atomic<int> frames{0};
+  std::atomic<bool> bad_shape{false};
+  std::atomic<int> backwards_steps{0};
+  std::atomic<int64_t> last_ts_us{0};
+  capture->SetHostSilence(false);
+  capture->SetAudioCallback([&](const CapturedAudioFrame& f) {
+    if (f.sample_rate != 48000 || f.channels != 2 || f.samples_per_channel != 480 ||
+        f.pcm_data.size() != 480u * 2u * sizeof(int16_t)) {
+      bad_shape = true;
+    }
+    const int64_t ts_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              f.timestamp.time_since_epoch())
+                              .count();
+    const int64_t previous = last_ts_us.exchange(ts_us);
+    if (previous != 0 && ts_us <= previous) {
+      backwards_steps.fetch_add(1);
+    }
+    ++frames;
+  });
+  if (!capture->Start(48000, 2)) GTEST_SKIP() << "no PulseAudio server on this machine";
+  EXPECT_TRUE(capture->IsCapturing());
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  capture->Stop();
+  EXPECT_FALSE(capture->IsCapturing());
+  EXPECT_GT(frames.load(), 50) << "a live monitor must deliver ten frames per 100 ms";
+  EXPECT_FALSE(bad_shape.load());
+  EXPECT_EQ(backwards_steps.load(), 0)
+      << "the emitted audio timeline must never step backwards";
+}
+#endif

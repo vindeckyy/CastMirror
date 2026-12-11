@@ -14,10 +14,10 @@ namespace castcore {
 namespace {
 
 // libswscale writes each output row in whole SIMD blocks (8 pixels on x86), so
-// when the fit width is not a multiple of the block it writes a few pixels past
-// the picture. Scaling into the middle of the frame puts those pixels in the
-// right-hand letterbox bar, which shows on the TV as a light stripe along the
-// picture's right edge (4 px for a 3:2 screen, whose fit width is 1620). The
+// the last partial block reaches past the fit rectangle. Scaling into the
+// middle of the frame puts that spill in the right-hand letterbox bar, which
+// shows on the TV as a light stripe along the picture's right edge. Initialize
+// keeps the fit width block-aligned so no block crosses the row end, and the
 // callers repaint that bar after every scale.
 //
 // plane_width (bytes) and plane_rows are the plane's real size. The bar is
@@ -95,6 +95,9 @@ bool GpuProcessor::Initialize(int src_width, int src_height, int dst_width, int 
   int fit_h = std::max(2, static_cast<int>(src_height * scale) & ~1);
   fit_w = std::min(fit_w, dst_width & ~1);
   fit_h = std::min(fit_h, dst_height & ~1);
+  // swscale writes whole blocks; keep the last one inside the row, or an
+  // unpadded destination (NV12 stride == width) overruns on the final row.
+  if (fit_w >= 8) fit_w &= ~7;
 
   int fit_x = ((dst_width - fit_w) / 2) & ~1;
   int fit_y = ((dst_height - fit_h) / 2) & ~1;
@@ -185,7 +188,7 @@ bool GpuProcessor::ConvertBgraToYuv420p(const CapturedVideoFrame& src, uint8_t* 
   if (!dst_y || !dst_u || !dst_v || y_stride <= 0 || u_stride <= 0 || v_stride <= 0) {
     return false;
   }
-  if (!EnsureSource(src) || !sws_ctx_) {
+  if (!EnsureSource(src)) {
     return false;
   }
   if (y_stride < dst_width_ || u_stride < dst_width_ / 2 || v_stride < dst_width_ / 2) {
@@ -252,7 +255,7 @@ bool GpuProcessor::ConvertBgraToNv12(const CapturedVideoFrame& src, uint8_t* dst
   if (!dst_y || !dst_uv || y_stride <= 0 || uv_stride <= 0) {
     return false;
   }
-  if (!EnsureSource(src) || !sws_ctx_nv12_) {
+  if (!EnsureSource(src)) {
     return false;
   }
   if (y_stride < dst_width_ || uv_stride < dst_width_) {
@@ -281,7 +284,7 @@ bool GpuProcessor::ConvertBgraToNv12(const CapturedVideoFrame& src, uint8_t* dst
       const size_t uv_rows = static_cast<size_t>((src.height + 1) / 2);
       const size_t uv_end = static_cast<size_t>(src.dmabuf_offset_uv) +
                             (uv_rows > 0 ? (uv_rows - 1) * src.dmabuf_stride + src.width : 0);
-      if (src.data.size() >= y_end && src.data.size() >= uv_end && sws_nv12_direct_) {
+      if (src.data.size() >= y_end && src.data.size() >= uv_end) {
         if (need_letterbox) {
           std::memset(dst_y, 16, static_cast<size_t>(y_stride) * dst_height_);
           std::memset(dst_uv, 128, static_cast<size_t>(uv_stride) * (dst_height_ / 2));

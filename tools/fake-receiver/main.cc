@@ -41,6 +41,20 @@ static void SignalHandler(int) {
   g_terminate = true;
 }
 
+// 0 is a valid request for an ephemeral port; anything above 65535 has to be
+// rejected instead of wrapping into an unrelated port via uint16_t.
+static bool ParsePort(const std::string& text, uint16_t* out) {
+  try {
+    size_t used = 0;
+    const int value = std::stoi(text, &used);
+    if (used != text.size() || value < 0 || value > 65535) return false;
+    *out = static_cast<uint16_t>(value);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 static void PrintHelp(const char* prog) {
   std::cout
       << "Usage: " << prog << " [tls_port] [udp_port] [options]\n"
@@ -75,10 +89,16 @@ class FakeCastReceiver {
     }
     running_ = true;
     is_ready_ = false;
+    udp_ready_ = false;
     tls_thread_ = std::thread(&FakeCastReceiver::TlsServerLoop, this);
     udp_thread_ = std::thread(&FakeCastReceiver::UdpMediaLoop, this);
-    while (!is_ready_.load() && running_.load()) {
+    while ((!is_ready_.load() || !udp_ready_.load()) && running_.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!is_ready_.load() || !udp_ready_.load() || !running_.load()) {
+      LOG_ERROR << "Fake Receiver listener failed before becoming ready";
+      Stop();
+      return false;
     }
     LOG_INFO << "Fake Cast Receiver running on 127.0.0.1:" << tls_port_.load()
              << " and UDP :" << udp_port_.load();
@@ -86,13 +106,15 @@ class FakeCastReceiver {
   }
 
   void Stop() {
-    if (!running_.exchange(false)) return;
+    running_ = false;
+    is_ready_ = false;
+    udp_ready_ = false;
     // Wake the accept() and recvfrom() calls with a throwaway connection and
     // datagram, join the threads, and only then close the sockets. Closing a
     // descriptor another thread is still blocked on is a data race.
     const uint16_t tls_p = tls_port_.load();
     const uint16_t udp_p = udp_port_.load();
-    if (tls_p > 0) {
+    if (tls_thread_.joinable() && tls_p > 0) {
       int dummy = socket(AF_INET, SOCK_STREAM, 0);
       if (dummy >= 0) {
         struct sockaddr_in addr{};
@@ -103,7 +125,7 @@ class FakeCastReceiver {
         close(dummy);
       }
     }
-    if (udp_p > 0) {
+    if (udp_thread_.joinable() && udp_p > 0) {
       int dummy_u = socket(AF_INET, SOCK_DGRAM, 0);
       if (dummy_u >= 0) {
         struct sockaddr_in uaddr{};
@@ -113,6 +135,17 @@ class FakeCastReceiver {
         sendto(dummy_u, "x", 1, 0, reinterpret_cast<struct sockaddr*>(&uaddr), sizeof(uaddr));
         close(dummy_u);
       }
+    }
+    // An established client sits in SSL_accept/SSL_read with no timeout, so
+    // tearing the connection down is what lets the TLS thread reach its loop
+    // condition.
+    const int cfd = current_client_fd_.load();
+    if (cfd >= 0) {
+#if defined(_WIN32)
+      shutdown(cfd, SD_BOTH);
+#else
+      shutdown(cfd, SHUT_RDWR);
+#endif
     }
     if (tls_thread_.joinable()) tls_thread_.join();
     if (udp_thread_.joinable()) udp_thread_.join();
@@ -307,8 +340,14 @@ class FakeCastReceiver {
     if (!ctx) return nullptr;
 
     EVP_PKEY* pkey = EVP_RSA_gen(2048);
-
     X509* x509 = X509_new();
+    if (!pkey || !x509) {
+      if (x509) X509_free(x509);
+      EVP_PKEY_free(pkey);
+      SSL_CTX_free(ctx);
+      return nullptr;
+    }
+
     ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
     X509_gmtime_adj(X509_get_notBefore(x509), 0);
     X509_gmtime_adj(X509_get_notAfter(x509), 31536000L);
@@ -324,13 +363,18 @@ class FakeCastReceiver {
         name, "CN", MBSTRING_ASC, (unsigned char*)"Fake Cast Receiver", -1, -1, 0);
     X509_set_issuer_name(x509, name);
 
-    X509_sign(x509, pkey, EVP_sha256());
-
-    SSL_CTX_use_certificate(ctx, x509);
-    SSL_CTX_use_PrivateKey(ctx, pkey);
+    const bool cert_installed = X509_sign(x509, pkey, EVP_sha256()) > 0 &&
+                                SSL_CTX_use_certificate(ctx, x509) > 0 &&
+                                SSL_CTX_use_PrivateKey(ctx, pkey) > 0;
 
     X509_free(x509);
     EVP_PKEY_free(pkey);
+
+    if (!cert_installed) {
+      LOG_ERROR << "Fake receiver failed to create its TLS certificate";
+      SSL_CTX_free(ctx);
+      return nullptr;
+    }
 
     return ctx;
   }
@@ -438,11 +482,19 @@ class FakeCastReceiver {
         non_loopback_packets_++;
       }
 
+      current_client_fd_.store(client_fd);
+
       SSL* ssl = SSL_new(ctx);
-      SSL_set_fd(ssl, client_fd);
+      if (!ssl || SSL_set_fd(ssl, client_fd) <= 0) {
+        if (ssl) SSL_free(ssl);
+        current_client_fd_.store(-1);
+        close(client_fd);
+        continue;
+      }
 
       if (SSL_accept(ssl) <= 0) {
         SSL_free(ssl);
+        current_client_fd_.store(-1);
         close(client_fd);
         continue;
       }
@@ -553,6 +605,9 @@ class FakeCastReceiver {
 
       SSL_shutdown(ssl);
       SSL_free(ssl);
+      // Cleared before close(): Stop() reads this to interrupt the handshake, and a
+      // closed descriptor number can already belong to another thread's socket.
+      current_client_fd_.store(-1);
       close(client_fd);
     }
 
@@ -639,6 +694,7 @@ class FakeCastReceiver {
     socklen_t ulen = sizeof(addr);
     getsockname(ufd, reinterpret_cast<struct sockaddr*>(&addr), &ulen);
     udp_port_.store(ntohs(addr.sin_port));
+    udp_ready_ = true;
 
     uint8_t buf[4096];
     uint32_t loop_count = 0;
@@ -762,6 +818,10 @@ class FakeCastReceiver {
   std::string bound_ip_ = "127.0.0.1";
   std::atomic<bool> running_{false};
   std::atomic<bool> is_ready_{false};
+  std::atomic<bool> udp_ready_{false};
+  // fd of the client the TLS thread is serving, so Stop() can shutdown() it out
+  // of a blocking SSL_accept/SSL_read.
+  std::atomic<int> current_client_fd_{-1};
   std::atomic<uint32_t> packets_received_{0};
   std::atomic<uint32_t> video_packets_received_{0};
   std::atomic<uint32_t> packets_dropped_{0};
@@ -839,13 +899,13 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--tls-port" && i + 1 < argc) {
-      try {
-        tls_port = static_cast<uint16_t>(std::stoi(argv[++i]));
-      } catch (...) {}
+      if (!ParsePort(argv[++i], &tls_port)) {
+        LOG_WARN << "Invalid TLS port: " << argv[i];
+      }
     } else if (arg == "--udp-port" && i + 1 < argc) {
-      try {
-        udp_port = static_cast<uint16_t>(std::stoi(argv[++i]));
-      } catch (...) {}
+      if (!ParsePort(argv[++i], &udp_port)) {
+        LOG_WARN << "Invalid UDP port: " << argv[i];
+      }
     } else if (arg == "--loss" && i + 1 < argc) {
       try {
         loss_rate = std::stod(argv[++i]);
@@ -865,19 +925,11 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (positionals.size() >= 1) {
-    try {
-      tls_port = static_cast<uint16_t>(std::stoi(positionals[0]));
-    } catch (...) {
-      LOG_WARN << "Invalid TLS port: " << positionals[0];
-    }
+  if (positionals.size() >= 1 && !ParsePort(positionals[0], &tls_port)) {
+    LOG_WARN << "Invalid TLS port: " << positionals[0];
   }
-  if (positionals.size() >= 2) {
-    try {
-      udp_port = static_cast<uint16_t>(std::stoi(positionals[1]));
-    } catch (...) {
-      LOG_WARN << "Invalid UDP port: " << positionals[1];
-    }
+  if (positionals.size() >= 2 && !ParsePort(positionals[1], &udp_port)) {
+    LOG_WARN << "Invalid UDP port: " << positionals[1];
   }
 
   FakeCastReceiver receiver(tls_port, udp_port);

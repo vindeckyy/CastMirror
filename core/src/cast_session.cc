@@ -6,7 +6,9 @@
 #include "castcore/logger.h"
 #include "castcore/net_platform.h"
 #include "castcore/thread_util.h"
+#include "castcore/video_encoder.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <chrono>
 #include <cstdlib>
@@ -73,6 +75,7 @@ CastSession::~CastSession() {
   // Start() left behind so no joinable thread is destroyed.
   StopMediaPipeline();
   JoinOrDetach(adapt_thread_, 500, "adaptation");
+  adapt_loop_running_ = false;
 }
 
 bool CastSession::IsActive() const {
@@ -124,7 +127,6 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
   } start_guard{starting_};
 
   target_device_ = device;
-  display_id_ = display_id;
   // Resolve the capture source: explicit options.source wins, else legacy
   // display_id is treated as a Monitor source.
   source_ = options.source.value_or(CaptureSource{CaptureSourceKind::kMonitor, display_id, ""});
@@ -178,7 +180,14 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
     return false;
   }
 
-  state_machine_.TransitionTo(SessionState::kConnecting, "Connecting to " + device.name);
+  if (!state_machine_.TransitionTo(SessionState::kConnecting,
+                                   "Connecting to " + device.name)) {
+    // The only state that refuses kConnecting is Stopping: another thread is
+    // already unwinding this cast (IsActive() is false there, so the check
+    // above let us in). Fail before the capture backend is created — on
+    // Wayland that call raises the screen-share portal prompt.
+    return false;
+  }
 
   std::shared_ptr<IDisplayCapture> capture = DisplayCaptureFactory::Create();
   if (!capture) {
@@ -315,6 +324,15 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
   adaptive_controller_.SetEnabled(options_.adaptive_enabled);
   adaptive_controller_.SetAllowResolutionChange(options_.adaptive_resolution_enabled);
   adaptive_controller_.SetBitrateCapKbps(bitrate_cap_kbps);
+  {
+    std::lock_guard<std::mutex> elock(encode_times_mutex_);
+    encode_times_count_ = 0;
+    encode_times_pos_ = 0;
+    encoded_frames_at_pressure_eval_ = 0;
+    dropped_frames_at_pressure_eval_ = 0;
+    encoded_frames_total_.store(0);
+    last_pressure_eval_ = {};
+  }
   lock.unlock();
 
   if (!NegotiateControlPlane()) {
@@ -366,13 +384,44 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
   // Clear starting_ before announcing kStreaming so state callbacks calling
   // GetStats() observe the live pipeline rather than the reduced startup view.
   starting_ = false;
-  state_machine_.TransitionTo(SessionState::kStreaming, "Your display is on " + device.name);
+  if (stop_requested_.load()) {
+    // A Stop() landed between the check above and this point, so the pipeline it
+    // tore down cannot stream. Announcing kStreaming here would report a live
+    // cast that never sends a frame and would leave the shared state machine in
+    // an active state with nobody left to undo it.
+    Stop();
+    return false;
+  }
+  if (!state_machine_.TransitionTo(SessionState::kStreaming,
+                                   "Your display is on " + device.name)) {
+    // A Stop() or a fatal failure moved the machine out from under this Start()
+    // between the check above and here (Idle/Stopping/Failed refuse
+    // kStreaming). Reporting success would leave a live pipeline and a dead
+    // state, so unwind instead. kReconnecting is the one refusal that is not a
+    // failure: the adaptation loop owns the session and is already bringing it
+    // back, so leave that attempt running.
+    if (state_machine_.GetState() != SessionState::kReconnecting) {
+      Stop();
+      return false;
+    }
+  }
   return true;
 }
 
 bool CastSession::NegotiateControlPlane() {
-  video_keys_ = MirroringNegotiator::GenerateRandomKeys();
-  audio_keys_ = enable_audio_ ? MirroringNegotiator::GenerateRandomKeys() : StreamEncryptionKeys{};
+  // Published under cv_mutex_, the lock that already guards the rest of the
+  // negotiation record: HandleWebrtcMessage() runs on the channel thread and
+  // parses an ANSWER with these keys while a reconnect (this function, on the
+  // adaptation thread) is replacing them. StreamEncryptionKeys owns strings, so
+  // an unguarded read is not a benign torn integer.
+  {
+    const StreamEncryptionKeys video_keys = MirroringNegotiator::GenerateRandomKeys();
+    const StreamEncryptionKeys audio_keys =
+        enable_audio_ ? MirroringNegotiator::GenerateRandomKeys() : StreamEncryptionKeys{};
+    std::lock_guard<std::mutex> lk(cv_mutex_);
+    video_keys_ = video_keys;
+    audio_keys_ = audio_keys;
+  }
 
   std::shared_ptr<CastChannel> channel;
   {
@@ -442,7 +491,9 @@ bool CastSession::NegotiateControlPlane() {
   // Statuses that arrive before our LAUNCH describe whatever was already
   // running on the TV; only ones after this point can confirm our launch.
   launch_sent_ = true;
-  launch_request_id_ = channel->LaunchApp(app_id);
+  // Launch confirmation is driven by launch_received_ + HandleReceiverStatus(),
+  // not by correlating this request id, so it is not kept.
+  channel->LaunchApp(app_id);
 
   {
     int launch_s = ConfigStore::Instance().Get().launch_timeout_s > 0
@@ -481,7 +532,21 @@ bool CastSession::NegotiateControlPlane() {
   channel->SetAppTransportId(transport_id);
   channel->ConnectVirtual(transport_id, "streaming_sender");
 
-  offer_seq_num_ = 1001;
+  // HandleWebrtcMessage() rejects an ANSWER whose seqNum is not the one we last
+  // offered, so a reconnect must not reuse the previous negotiation's number:
+  // a late ANSWER for the pre-reconnect OFFER (which carries fresh-encrypted
+  // keys the receiver never saw) would otherwise be taken as the reply to this
+  // one. The first negotiation always uses 1001.
+  //
+  // The number is read on the channel thread, so it is written under cv_mutex_
+  // and carried to CreateOfferJson() as a local: a reconnect must not publish a
+  // new offer number while the previous ANSWER is still being correlated.
+  int offer_seq_num;
+  {
+    std::lock_guard<std::mutex> lk(cv_mutex_);
+    offer_seq_num_ = reconnecting ? offer_seq_num_ + 1 : 1001;
+    offer_seq_num = offer_seq_num_;
+  }
   int audio_bps =
       options_.audio_bitrate_bps > 0 ? static_cast<int>(options_.audio_bitrate_bps) : 192000;
   StreamStats offer_stats;
@@ -489,14 +554,22 @@ bool CastSession::NegotiateControlPlane() {
     std::lock_guard<std::mutex> plock(params_mutex_);
     offer_stats = current_stats_;
   }
-  std::string offer_json = MirroringNegotiator::CreateOfferJson(offer_seq_num_,
+  int offer_max_kbps = offer_stats.bitrate_kbps;
+  if (bitrate_override_kbps_ > 0) {
+    const auto caps = CapabilityModel::Evaluate(target_device_);
+    offer_max_kbps =
+        std::max(offer_max_kbps,
+                 static_cast<int>(std::min(bitrate_override_kbps_, caps.max_bitrate_kbps)));
+  }
+  std::string offer_json = MirroringNegotiator::CreateOfferJson(offer_seq_num,
                                                                 offer_stats,
                                                                 enable_audio_,
                                                                 video_keys_,
                                                                 audio_keys_,
                                                                 video_codec_,
                                                                 offer_stats.target_delay_ms,
-                                                                audio_bps);
+                                                                audio_bps,
+                                                                offer_max_kbps);
 
   LOG_INFO << "Sending OFFER to Mirroring App (transportId: " << transport_id << ")...";
   channel->SendCastMessage(kNamespaceWebrtc, offer_json, transport_id, "streaming_sender");
@@ -583,15 +656,11 @@ bool CastSession::StartStreamingMedia() {
       }
       adaptive_controller_.OnFeedback(adj);
     }
-#if !defined(_WIN32)
     // Both streams use one latched delay. A receiver that asks for a change on
     // the audio stream must not be ignored, or it plays the two streams at
-    // different buffer depths.
+    // different buffer depths. This holds on every platform, so it is not
+    // conditional.
     const bool accepts_delay = from_video_or_platform || fb.sender_ssrc == audio_ssrc;
-#else
-    (void)audio_ssrc;
-    const bool accepts_delay = from_video_or_platform;
-#endif
     // Cast adaptive-latency extension: the receiver can request a playout
     // delay. Honour it — the controller value is latched into
     // playout_delay_ms_ once per adaptation tick and stamped onto every
@@ -619,8 +688,20 @@ bool CastSession::StartStreamingMedia() {
   venc_cfg.playout_delay_ms =
       stats_snapshot.target_delay_ms > 0 ? stats_snapshot.target_delay_ms : 200;
 
-  video_encoder_ = VideoEncoderFactory::Create(video_codec_);
-  if (!video_encoder_ || !video_encoder_->Initialize(venc_cfg)) {
+  // Built into a local and published only once it is fully configured: this
+  // also runs on the reconnect path (where starting_ is false), so GetStats(),
+  // SetLiveVideoBitrateKbps() and the transport's PLI callback read
+  // video_encoder_ under video_encoder_mutex_ from other threads.
+  // A previous encoder is freed on the release worker (see
+  // ReleaseEncoderLater), which takes ~250 ms on h264_nvenc. Opening the new
+  // one first would hold two GPU sessions at once on the reconnect path, and
+  // NVENC caps concurrent sessions - on the consumer drivers that cap is low
+  // enough that Initialize() would fail and the reconnect would be lost. The
+  // wait is zero when nothing is pending, and it is on the start path, not the
+  // user-visible stop path.
+  DrainEncoderReleases();
+  auto video_encoder = VideoEncoderFactory::Create(video_codec_);
+  if (!video_encoder || !video_encoder->Initialize(venc_cfg)) {
     LOG_ERROR << "Failed to initialize video encoder";
     StopMediaPipeline();
     return false;
@@ -629,7 +710,7 @@ bool CastSession::StartStreamingMedia() {
     StopMediaPipeline();
     return false;
   }
-  LOG_INFO << "Video encoder: " << video_encoder_->EncoderName();
+  LOG_INFO << "Video encoder: " << video_encoder->EncoderName();
 
   // Share a single clock origin between audio and video so RTP timestamps
   // for both streams reference the same absolute time. Without this, each
@@ -637,12 +718,19 @@ bool CastSession::StartStreamingMedia() {
   // and video frames arrive at different times the receiver sees them on
   // different timelines, causing persistent A/V desync.
   //
-  // The origin is latched slightly in the past because capture timestamps now
-  // come from the source (WASAPI QPC position / DXGI LastPresentTime) and can
-  // predate this call; encoders clamp negative offsets to zero, which would
-  // shift the first frames of one stream and break their relative alignment.
-  auto shared_clock_origin = std::chrono::steady_clock::now() - std::chrono::milliseconds(500);
-  video_encoder_->SetClockOrigin(shared_clock_origin);
+  // The origin is latched one second in the past because capture timestamps
+  // come from the source (WASAPI QPC position / DXGI LastPresentTime /
+  // PulseAudio's reviewed sink latency) and can predate this call. Encoders
+  // clamp negative offsets to zero, which would shift the first frames of one
+  // stream and break their relative alignment. A second covers Bluetooth-class
+  // sink latency, where the first audio frame's content instant can be several
+  // hundred milliseconds old.
+  auto shared_clock_origin = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+  video_encoder->SetClockOrigin(shared_clock_origin);
+  {
+    std::lock_guard<std::mutex> elock(video_encoder_mutex_);
+    video_encoder_ = std::move(video_encoder);
+  }
 
   if (enable_audio_) {
     AudioEncoderConfig aenc_cfg;
@@ -654,15 +742,24 @@ bool CastSession::StartStreamingMedia() {
     aenc_cfg.playout_delay_ms =
         stats_snapshot.target_delay_ms > 0 ? stats_snapshot.target_delay_ms : 200;
 
-    audio_encoder_ = AudioEncoderFactory::Create(AudioCodec::kOpus);
-    if (!audio_encoder_ || !audio_encoder_->Initialize(aenc_cfg)) {
+    auto audio_encoder = AudioEncoderFactory::Create(AudioCodec::kOpus);
+    if (!audio_encoder || !audio_encoder->Initialize(aenc_cfg)) {
       LOG_WARN << "Audio encoder initialization failed; continuing without captured audio";
-      audio_encoder_.reset();
+      {
+        std::lock_guard<std::mutex> audio_lock(audio_mutex_);
+        audio_encoder_.reset();
+      }
       std::lock_guard<std::mutex> ptr_lock(pipeline_ptr_mutex_);
       audio_crypto_.reset();
       audio_packetizer_.reset();
     } else {
-      audio_encoder_->SetClockOrigin(shared_clock_origin);
+      audio_encoder->SetClockOrigin(shared_clock_origin);
+      // Same contract as the video encoder above: audio_mutex_ is what the
+      // capture thread and SetLiveAudioBitrateBps() take to read this pointer.
+      {
+        std::lock_guard<std::mutex> audio_lock(audio_mutex_);
+        audio_encoder_ = std::move(audio_encoder);
+      }
       uint32_t target_pid = 0;
       bool share_no_audio = false;
       if (!options_.audio_process_name.empty()) {
@@ -785,6 +882,7 @@ bool CastSession::StartStreamingMedia() {
   // Assigning over a joinable std::thread would call std::terminate.
   if (!adapt_thread_.joinable()) {
     adapt_thread_ = std::thread(&CastSession::AdaptationLoop, this);
+    adapt_loop_running_ = true;
   }
   if (stop_requested_.load()) {
     StopMediaPipeline();
@@ -841,8 +939,80 @@ void CastSession::VideoEncodeLoop() {
       frame = std::move(*pending_video_frame_);
       pending_video_frame_.reset();
     }
+    const auto pipeline_start = std::chrono::steady_clock::now();
     ProcessVideoFrame(frame);
+    RecordVideoPipelineTime(pipeline_start);
   }
+}
+
+void CastSession::RecordVideoPipelineTime(std::chrono::steady_clock::time_point started) {
+  const int64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+  const int32_t clamped = static_cast<int32_t>(std::clamp<int64_t>(elapsed_us, 0, 1000000));
+  {
+    std::lock_guard<std::mutex> lock(encode_times_mutex_);
+    encode_times_us_[encode_times_pos_] = clamped;
+    encode_times_pos_ = (encode_times_pos_ + 1) % encode_times_us_.size();
+    if (encode_times_count_ < encode_times_us_.size()) {
+      ++encode_times_count_;
+    }
+  }
+  encoded_frames_total_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CastSession::EvaluateEncodePressure() {
+  const auto now = std::chrono::steady_clock::now();
+  if (last_pressure_eval_.time_since_epoch().count() != 0 &&
+      now - last_pressure_eval_ < std::chrono::seconds(2)) {
+    return;
+  }
+  last_pressure_eval_ = now;
+
+  std::array<int32_t, 240> samples{};
+  size_t count = 0;
+  {
+    std::lock_guard<std::mutex> lock(encode_times_mutex_);
+    count = encode_times_count_;
+    std::copy_n(encode_times_us_.begin(), count, samples.begin());
+  }
+
+  const uint64_t encoded_total = encoded_frames_total_.load(std::memory_order_relaxed);
+  const uint64_t encoded_delta = encoded_total - encoded_frames_at_pressure_eval_;
+  encoded_frames_at_pressure_eval_ = encoded_total;
+  const uint64_t dropped_total = video_frames_dropped_capture_.load(std::memory_order_relaxed);
+  const uint64_t dropped_delta = dropped_total - dropped_frames_at_pressure_eval_;
+  dropped_frames_at_pressure_eval_ = dropped_total;
+
+  // A frozen stream or a stalled encoder produced no timing evidence in this
+  // window; re-reporting the previous p90 would ratchet the ladder down while
+  // nothing is being encoded. Dropped captures still count: frames arriving
+  // with no encoder consuming them is exactly the pressure this guards.
+  if (encoded_delta == 0 && dropped_delta == 0) return;
+
+  if (count < 8) return;
+
+  std::vector<int32_t> sorted(samples.begin(), samples.begin() + count);
+  const size_t p90_index = (sorted.size() * 9) / 10;
+  std::nth_element(sorted.begin(), sorted.begin() + p90_index, sorted.end());
+  const int target_fps = std::max(1, adaptive_controller_.GetCurrentFramerate());
+  const double budget_us = 1000000.0 / target_fps;
+  const double utilization = static_cast<double>(sorted[p90_index]) / budget_us;
+
+  // A capture source faster than the target (a 120 Hz compositor feeding a
+  // 60 fps session) supersedes frames in the mailbox without the encoder being
+  // behind. Only the part of the drop count that fills a frame deficit against
+  // the window's expected frames is real pressure.
+  const uint64_t expected_frames = static_cast<uint64_t>(target_fps) * 2;
+  const uint64_t deficit =
+      expected_frames > encoded_delta ? expected_frames - encoded_delta : 0;
+  const double dropped_fraction =
+      expected_frames > 0
+          ? static_cast<double>(std::min(dropped_delta, deficit)) /
+                static_cast<double>(expected_frames)
+          : 0.0;
+
+  adaptive_controller_.ReportEncodeUtilization(utilization, dropped_fraction);
 }
 
 void CastSession::ProcessVideoFrame(const CapturedVideoFrame& vf) {
@@ -865,16 +1035,19 @@ void CastSession::ProcessVideoFrame(const CapturedVideoFrame& vf) {
   // The capturer signals that the source disappeared (e.g. the shared window
   // was closed). Fail the session with a clear message instead of stalling.
   if (vf.source_lost) {
-    FailSession(source_.IsWindow() ? "Shared window was closed" : "Capture source was lost");
+    // source_ is written by StartStreamingMedia() on the adaptation thread during
+    // a reconnect, so read the flag under its lock rather than racing on the
+    // whole struct (which owns a std::string).
+    bool window_source;
+    {
+      std::lock_guard<std::mutex> plock(params_mutex_);
+      window_source = source_.IsWindow();
+    }
+    FailSession(window_source ? "Shared window was closed" : "Capture source was lost");
     return;
   }
 
   last_video_capture_us_.store(SteadyUs(vf.timestamp));
-  SampleAvCaptureOffset();
-
-  // Structured diagnostics: per-frame breadcrumb capture->gpu->encode->crypto->rtp->udp
-  // capture stage starts now, gpu is inside Encode (BGRA->YUV), encode measured directly
-  auto pipeline_start = std::chrono::steady_clock::now();
 
   EncodedFrame raw_frame;
   int64_t encode_ms = 0;
@@ -924,15 +1097,17 @@ void CastSession::ProcessVideoFrame(const CapturedVideoFrame& vf) {
     // Use steady duration for pipeline if needed, but spec requires encode_ms
     Logger::Instance().LogBreadcrumb(
         raw_frame.frame_id, encode_ms, udp_bytes, st.round_trip_time_ms, st.nacks_received);
-    // Also emit detailed extended breadcrumb for debugging (same file, extra context)
     // Keep line-oriented JSON: each line is a JSON object
-    (void)pipeline_start;  // suppress unused warning if not used elsewhere
   }
 }
 
 void CastSession::ProcessAudioFrame(const CapturedAudioFrame& af) {
   // Thin wrapper: the mute decision belongs here, not in the shared body, so
-  // that silence injection does not recurse back through it.
+  // that silence injection does not recurse back through it. A/V offset
+  // sampling also belongs here: silence keepalives are not captured content and
+  // their timestamps would drag the measured offset with them.
+  last_audio_capture_us_.store(SteadyUs(af.timestamp));
+  SampleAvCaptureOffset();
   ProcessAudioFrameInternal(af, /*allow_mute_check=*/true);
 }
 
@@ -958,9 +1133,6 @@ void CastSession::ProcessAudioFrameInternal(const CapturedAudioFrame& af, bool a
     return;
   }
 
-  last_audio_capture_us_.store(SteadyUs(af.timestamp));
-  SampleAvCaptureOffset();
-
   // The emitted audio timeline must advance by exactly one frame per frame
   // emitted. Two clocks want to drive it and they do not agree: the capture
   // layer projects from the QPC render position and only advances when the
@@ -974,12 +1146,20 @@ void CastSession::ProcessAudioFrameInternal(const CapturedAudioFrame& af, bool a
   // audio_encoder derives rtp_timestamp from frame.timestamp, and that value is
   // what the packetizer puts on the wire. Clamping the EncodedFrame afterwards
   // would move capture_time while leaving the transmitted timestamp untouched.
-  // Frames arrive at the real capture rate, so pinning each stamp to one frame
-  // past the last emitted frame keeps the audio timeline locked to video while
-  // staying monotonic whichever clock supplied the frame.
+  // Frames arrive at the real capture rate, so pinning each stamp to at least
+  // one frame (minus the rate-correction margin) past the last emitted frame
+  // keeps the audio timeline monotonic whichever clock supplied the frame,
+  // while still letting the capture layer's measured rate through.
   const int64_t rate = af.sample_rate > 0 ? af.sample_rate : 48000;
+  // The clamp is a monotonicity floor, not a rate: a full nominal 10 ms step
+  // would pull back every stamp the capture layer deliberately advanced by
+  // 9.999 ms to follow a fast sound-card clock, erasing the rate correction.
+  // Half a percent below nominal leaves room for the ±2000 ppm correction and
+  // still stops a backwards stamp or a silence keepalive from shortening time.
   const int64_t frame_us = 1000000LL * static_cast<int64_t>(af.samples_per_channel) / rate;
-  const int64_t min_capture_us = last_audio_emit_us_.load() + frame_us;
+  const int64_t cadence_us = std::max<int64_t>(frame_us * 995 / 1000, 1);
+  const int64_t last_capture_us = last_audio_emit_us_.load();
+  const int64_t min_capture_us = last_capture_us + cadence_us;
   CapturedAudioFrame stamped = af;
   if (SteadyUs(af.timestamp) < min_capture_us) {
     stamped.timestamp =
@@ -1008,9 +1188,9 @@ void CastSession::ProcessAudioFrameInternal(const CapturedAudioFrame& af, bool a
 
 // A frame the capture layer is not producing: the endpoint went quiet, or the
 // user muted. There is no capture timeline to continue here, so the wall clock
-// is the only reference; ProcessAudioFrameInternal pins the stamp to be at
-// least one frame past the last emitted frame, which is what keeps the audio
-// timeline monotonic and locked to video.
+// is the only reference; ProcessAudioFrameInternal pins the stamp to the
+// monotonicity floor past the last emitted frame, which keeps the audio
+// timeline moving forward without shortening time.
 void CastSession::InjectSilenceAudioFrame() {
   CapturedAudioFrame af;
   af.sample_rate = 48000;
@@ -1022,6 +1202,11 @@ void CastSession::InjectSilenceAudioFrame() {
 }
 
 void CastSession::SampleAvCaptureOffset() {
+  // A frozen stream stops stamping last_video_capture_us_ (ProcessVideoFrame
+  // returns before it), so sampling here would add the freeze duration to every
+  // audio frame and report a drift that is an artefact of the freeze, not a
+  // desync. The window restarts from the first frame after unfreeze.
+  if (is_frozen_.load()) return;
   const int64_t audio_us = last_audio_capture_us_.load();
   const int64_t video_us = last_video_capture_us_.load();
   if (audio_us == 0 || video_us == 0) return;
@@ -1095,13 +1280,10 @@ void CastSession::HandleFatalFailure() {
   if (cb) {
     cb(reason);
   }
+  // The matrix decides kFailed before it ever consults the per-state rows, so
+  // this transition cannot be refused.
   if (state_machine_.GetState() != SessionState::kFailed) {
-    if (state_machine_.CanTransitionTo(SessionState::kFailed)) {
-      state_machine_.TransitionTo(SessionState::kFailed, reason);
-    } else {
-      LOG_WARN << "HandleFatalFailure: unexpected cannot transition to Failed from "
-               << SessionStateToString(state_machine_.GetState());
-    }
+    state_machine_.TransitionTo(SessionState::kFailed, reason);
   }
 }
 
@@ -1164,7 +1346,13 @@ void CastSession::AdaptationLoop() {
         }
       }
 
-      int sleep_sec = std::min(8, 1 << std::max(0, recovery_.GetAttemptCount() - 1));
+      // Cap the exponent, not the result: `1 << n` is signed-overflow UB once a
+      // long reconnect window lets the attempt count reach 31, and a masked
+      // shift would then collapse the backoff to a 1 s retry storm. 1/2/4/8 s
+      // is the same schedule this had for the first four attempts.
+      const int backoff_exp = std::clamp(recovery_.GetAttemptCount() - 1, 0, 3);
+      const int sleep_sec = 1 << backoff_exp;
+
       // Phase 0.5 audit: verify matrix allows this transition.
       if (state_machine_.CanTransitionTo(SessionState::kReconnecting)) {
         state_machine_.TransitionTo(SessionState::kReconnecting,
@@ -1203,8 +1391,13 @@ void CastSession::AdaptationLoop() {
           state_machine_.TransitionTo(SessionState::kStreaming,
                                       "Your display is on " + dev_copy.name);
         } else {
+          // A concurrent Stop() or fatal failure moved the machine out from
+          // under the recovery. Keep the pipeline down: streaming with a state
+          // that no longer owns it is the orphan session Stop() exists to
+          // prevent.
           LOG_WARN << "AdaptationLoop: cannot transition to Streaming from "
                    << SessionStateToString(state_machine_.GetState());
+          StopMediaPipeline();
         }
       } else {
         StopMediaPipeline();
@@ -1317,50 +1510,58 @@ void CastSession::AdaptationLoop() {
       }
     }
 
+    EvaluateEncodePressure();
     MaybeLogSessionStats();
 
     StreamStats updated;
     bool adapted = false;
     bool reconfigure_failed = false;
     {
-      std::lock_guard<std::mutex> session_lock(params_mutex_);
-      if (adaptive_controller_.CheckAdaptation(updated)) {
-        adapted = true;
+      std::unique_lock<std::mutex> session_lock(params_mutex_);
+      adapted = adaptive_controller_.CheckAdaptation(updated);
+      if (adapted) {
         current_stats_.bitrate_kbps = updated.bitrate_kbps;
         current_stats_.target_delay_ms = updated.target_delay_ms;
         current_stats_.current_resolution = updated.current_resolution;
         current_stats_.current_framerate = updated.current_framerate;
+      }
+      // The codec work below can reopen the encoder, which takes hundreds of
+      // milliseconds, so the parameters lock is dropped first: GetStats() takes
+      // it on the GUI thread (stats timer) and on the channel thread (the
+      // GET_STATUS reply) and must not stall for a whole rebuild.
+      session_lock.unlock();
 
-        std::lock_guard<std::mutex> elock(video_encoder_mutex_);
-        if (video_encoder_) {
-          const VideoEncoderConfig enc_cfg = video_encoder_->GetConfig();
-          const bool geometry_changed =
-              enc_cfg.width != (updated.current_resolution.width & ~1) ||
-              enc_cfg.height != (updated.current_resolution.height & ~1) ||
-              enc_cfg.framerate != updated.current_framerate;
-          const bool bitrate_changed = enc_cfg.bitrate_kbps != updated.bitrate_kbps;
-          if (geometry_changed) {
-            VideoEncoderConfig new_cfg = enc_cfg;
-            new_cfg.width = updated.current_resolution.width & ~1;
-            new_cfg.height = updated.current_resolution.height & ~1;
-            new_cfg.framerate = updated.current_framerate;
-            new_cfg.bitrate_kbps = updated.bitrate_kbps;
-            new_cfg.playout_delay_ms = updated.target_delay_ms;
-            new_cfg.gop_size = 0;  // let encoder pick (intra_refresh => large GOP)
-            reconfigure_failed = !video_encoder_->Reconfigure(new_cfg);
-            if (!reconfigure_failed) {
-              // A clean IDR prevents decoder artifacts after a VAAPI/x264
-              // rate-control change.
-              video_encoder_->ForceKeyFrame();
-            }
-          } else if (bitrate_changed) {
-            // Rate is settable in place. Reopening the encoder for a
-            // bitrate-only step tore down and rebuilt the codec ~20 times in
-            // 4.5 minutes on a healthy link, and each rebuild blocked the
-            // encode thread for its duration — a visible picture freeze.
-            video_encoder_->SetBitrate(updated.bitrate_kbps);
+      if (!adapted) continue;
+
+      std::lock_guard<std::mutex> elock(video_encoder_mutex_);
+      if (video_encoder_) {
+        const VideoEncoderConfig enc_cfg = video_encoder_->GetConfig();
+        const bool geometry_changed =
+            enc_cfg.width != (updated.current_resolution.width & ~1) ||
+            enc_cfg.height != (updated.current_resolution.height & ~1) ||
+            enc_cfg.framerate != updated.current_framerate;
+        const bool bitrate_changed = enc_cfg.bitrate_kbps != updated.bitrate_kbps;
+        if (geometry_changed) {
+          VideoEncoderConfig new_cfg = enc_cfg;
+          new_cfg.width = updated.current_resolution.width & ~1;
+          new_cfg.height = updated.current_resolution.height & ~1;
+          new_cfg.framerate = updated.current_framerate;
+          new_cfg.bitrate_kbps = updated.bitrate_kbps;
+          new_cfg.playout_delay_ms = updated.target_delay_ms;
+          new_cfg.gop_size = 0;  // let encoder pick (intra_refresh => large GOP)
+          reconfigure_failed = !video_encoder_->Reconfigure(new_cfg);
+          if (!reconfigure_failed) {
+            // A clean IDR prevents decoder artifacts after a VAAPI/x264
+            // rate-control change.
             video_encoder_->ForceKeyFrame();
           }
+        } else if (bitrate_changed) {
+          // Rate is settable in place. Reopening the encoder for a
+          // bitrate-only step tore down and rebuilt the codec ~20 times in
+          // 4.5 minutes on a healthy link, and each rebuild blocked the
+          // encode thread for its duration — a visible picture freeze.
+          video_encoder_->SetBitrate(updated.bitrate_kbps);
+          video_encoder_->ForceKeyFrame();
         }
       }
     }
@@ -1372,6 +1573,18 @@ void CastSession::AdaptationLoop() {
       if (auto cap = DisplayCapture()) {
         cap->SetTargetFps(updated.current_framerate);
       }
+      // The measurements collected for the old geometry must not judge the new
+      // one: a run of slow 1080p frames would still sit in the p90 window
+      // after a step to 720p and trigger a second, unnecessary downshift.
+      {
+        std::lock_guard<std::mutex> elock(encode_times_mutex_);
+        encode_times_count_ = 0;
+        encode_times_pos_ = 0;
+      }
+      encoded_frames_at_pressure_eval_ =
+          encoded_frames_total_.load(std::memory_order_relaxed);
+      dropped_frames_at_pressure_eval_ =
+          video_frames_dropped_capture_.load(std::memory_order_relaxed);
 
       LOG_INFO << "Adaptive encode -> " << updated.current_resolution.width << "x"
                << updated.current_resolution.height << " @" << updated.current_framerate << "fps, "
@@ -1447,19 +1660,27 @@ void CastSession::StopMediaPipeline() {
     transport->Stop();
   }
 
-  std::lock_guard<std::mutex> elock(video_encoder_mutex_);
-  std::lock_guard<std::mutex> audio_lock(audio_mutex_);
-  std::lock_guard<std::mutex> ptr_lock(pipeline_ptr_mutex_);
-  video_encoder_.reset();
-  audio_encoder_.reset();
-  video_crypto_.reset();
-  audio_crypto_.reset();
-  video_packetizer_.reset();
-  audio_packetizer_.reset();
-  transport_.reset();
-  // Keep the stopped capture backend for reconnect. StartStreamingMedia()
-  // replaces its callback and restarts it; the session destructor releases it.
-  audio_capture_.reset();
+  std::unique_ptr<IVideoEncoder> released_encoder;
+  {
+    std::lock_guard<std::mutex> elock(video_encoder_mutex_);
+    std::lock_guard<std::mutex> audio_lock(audio_mutex_);
+    std::lock_guard<std::mutex> ptr_lock(pipeline_ptr_mutex_);
+    // The capture, encode, adaptation and transport threads are all joined by
+    // this point, so this is the last reference and the free observes nothing.
+    // h264_nvenc's free alone is ~250 ms of GPU-session teardown, which is not
+    // latency the stop path should spend.
+    released_encoder = std::move(video_encoder_);
+    audio_encoder_.reset();
+    video_crypto_.reset();
+    audio_crypto_.reset();
+    video_packetizer_.reset();
+    audio_packetizer_.reset();
+    transport_.reset();
+    // Keep the stopped capture backend for reconnect. StartStreamingMedia()
+    // replaces its callback and restarts it; the session destructor releases it.
+    audio_capture_.reset();
+  }
+  ReleaseEncoderLater(std::move(released_encoder));
   auto pipeline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - pipeline_start)
                          .count();
@@ -1493,7 +1714,7 @@ void CastSession::FailSession(const std::string& reason) {
   // When the adaptation loop is active, let it perform teardown on its own
   // thread so neither video_encode_thread_, receive_thread_, nor adapt_thread_
   // ever detaches itself via JoinOrDetach.
-  if (adapt_thread_.joinable()) {
+  if (adapt_loop_running_.load()) {
     return;
   }
 
@@ -1513,12 +1734,8 @@ void CastSession::FailSession(const std::string& reason) {
   if (cb) {
     cb(reason);
   }
-  // Phase 0.5: audit FailSession caller — ensure TransitionTo Failed is valid.
-  // (Any state can go to Failed, so this should always succeed.)
-  if (!state_machine_.CanTransitionTo(SessionState::kFailed)) {
-    LOG_WARN << "FailSession: unexpected cannot transition to Failed from "
-             << SessionStateToString(state_machine_.GetState());
-  }
+  // Phase 0.5: audit FailSession caller — TransitionTo Failed is unconditional,
+  // because the matrix decides that target before the per-state rows.
   Stop();
 }
 
@@ -1616,6 +1833,23 @@ void CastSession::SetAdaptiveResolutionChangeAllowed(bool allow) {
 void CastSession::Stop() {
   std::lock_guard<std::recursive_mutex> stop_lock(stop_mutex_);
   if (stopped_) {
+    // A repeat Stop() used to be a pure no-op, but Stop() is the only place in
+    // the core that can put the shared StateMachine back to Idle, and a Start()
+    // that was cancelled between its last stop_requested_ check and a
+    // TransitionTo() has already driven it into an active state that this
+    // session will never leave. Every later cast on the engine would then fail
+    // its "session already active" check for the life of the process, so settle
+    // it here.
+    //
+    // Only while this object's own Start() is still unwinding (starting_):
+    // that is the one case where this session can leave the machine active with
+    // nobody to undo it. A session whose Start() has already returned owns no
+    // part of the machine any more — CastEngine puts the next session on the
+    // same StateMachine, and settling Idle from here would cancel a cast that
+    // is already streaming.
+    if (starting_.load() && state_machine_.IsActive()) {
+      state_machine_.TransitionTo(SessionState::kIdle, "Cast cancelled");
+    }
     return;
   }
   auto stop_start = std::chrono::steady_clock::now();
@@ -1642,11 +1876,9 @@ void CastSession::Stop() {
   SessionState cur_before = state_machine_.GetState();
   if (cur_before != SessionState::kIdle && cur_before != SessionState::kStopping &&
       !(cur_before == SessionState::kFailed && fail_requested_.load())) {
-    if (state_machine_.CanTransitionTo(SessionState::kStopping)) {
-      state_machine_.TransitionTo(SessionState::kStopping, "Stopping");
-    } else if (cur_before == SessionState::kFailed) {
-      LOG_WARN << "Stop(): cannot transition Failed -> Stopping";
-    }
+    // Stopping is accepted from every state except Idle (the matrix decides that
+    // before the per-state rows), so there is no refusal to report here.
+    state_machine_.TransitionTo(SessionState::kStopping, "Stopping");
   }
 
   auto pipeline_start = std::chrono::steady_clock::now();
@@ -1660,6 +1892,10 @@ void CastSession::Stop() {
   }
 
   JoinOrDetach(adapt_thread_, 500, "adaptation");
+  // Cleared after the join, not before: a FailSession() on the video thread
+  // during this Stop() must still hand teardown back instead of blocking on
+  // stop_mutex_ while Stop() waits to join that very thread.
+  adapt_loop_running_ = false;
 
   {
     auto ch = Channel();
@@ -1691,13 +1927,10 @@ void CastSession::Stop() {
     if (cur == SessionState::kFailed) {
       // Already transitioned to Failed (e.g. by HandleFatalFailure).
     } else if (cur == SessionState::kStopping) {
-      if (state_machine_.CanTransitionTo(SessionState::kFailed)) {
-        state_machine_.TransitionTo(
-            SessionState::kFailed, reason.empty() ? "Connection lost — tap Cast to retry" : reason);
-      } else {
-        LOG_WARN << "Stop(): cannot transition Stopping -> Failed, falling back to Idle";
-        state_machine_.TransitionTo(SessionState::kIdle, "Cast Stopped (fallback)");
-      }
+      // The matrix can never refuse a transition to Failed, so there is no
+      // fallback arm to report.
+      state_machine_.TransitionTo(
+          SessionState::kFailed, reason.empty() ? "Connection lost — tap Cast to retry" : reason);
     } else {
       state_machine_.TransitionTo(SessionState::kFailed,
                                   reason.empty() ? "Connection lost — tap Cast to retry" : reason);
@@ -1769,7 +2002,10 @@ void CastSession::OnChannelMessage(const std::string& ns, const std::string& pay
           // app took over). Relaunching would fight the user, so end the cast.
           LOG_INFO << "Mirroring app closed on the receiver; ending the session";
           FailSession("The cast was ended on the TV");
-        } else if (starting_.load() && !adapt_thread_.joinable()) {
+        } else if (starting_.load()) {
+          // starting_ is the startup window on its own: the adaptation thread
+          // is created while Start() is still in flight, and its std::thread is
+          // not safe to inspect from this (channel) thread.
           LOG_WARN << "Receiver sent CLOSE during startup";
           {
             std::lock_guard<std::mutex> lk(cv_mutex_);
@@ -1790,16 +2026,21 @@ void CastSession::OnChannelMessage(const std::string& ns, const std::string& pay
 void CastSession::OnChannelStatus(bool is_connected, const std::string& error_msg) {
   if (!is_connected && !stop_requested_.load()) {
     LOG_WARN << "Cast Channel connection lost: " << error_msg;
+    // One snapshot of the startup window, taken here so the branch that
+    // latches the failure and the branch that starts a reconnect cannot
+    // disagree with each other. The adaptation thread is created while Start()
+    // is still running, so its std::thread cannot be probed from this thread.
+    const bool during_start = starting_.load();
     {
       std::lock_guard<std::mutex> lk(cv_mutex_);
       channel_disconnected_ = true;
-      if (starting_.load() && !adapt_thread_.joinable()) {
+      if (during_start) {
         fail_reason_ = "Cast channel disconnected: " + error_msg;
         fail_requested_ = true;
       }
     }
     cv_.notify_all();
-    if (!(starting_.load() && !adapt_thread_.joinable())) {
+    if (!during_start) {
       RequestReconnect("Cast channel disconnected: " + error_msg);
     }
   }
@@ -1819,8 +2060,10 @@ void CastSession::HandleReceiverStatus(const std::string& payload) {
     if (apps.is_array() && !apps.empty()) {
       for (const auto& app : apps) {
         std::string app_id = app.value("appId", "");
-        if (app_id == kMirroringAudioVideoAppId || app_id == kMirroringAudioOnlyAppId ||
-            app_id == "85CDB22F" || app_id == "0F5096E8") {
+        // Same two ids LaunchApp() offers, from the generated header, so a
+        // refreshed cast_app_ids.h cannot leave this check accepting the old
+        // ones.
+        if (app_id == kCastMirroringAudioVideoAppId || app_id == kCastMirroringAudioOnlyAppId) {
           std::string session_id = app.value("sessionId", "");
           std::string transport_id = app.value("transportId", "");
           if (transport_id.empty()) {
@@ -1848,26 +2091,30 @@ void CastSession::HandleWebrtcMessage(const std::string& payload) {
     auto j = nlohmann::json::parse(payload);
     std::string type = j.value("type", "");
     if (type == "ANSWER") {
-      // An ANSWER for some other OFFER (stale, or a duplicate after a
-      // reconnect) must not be taken as the reply to the one we just sent.
-      if (j.contains("seqNum") && j["seqNum"].is_number_integer() &&
-          j["seqNum"].get<int>() != offer_seq_num_) {
-        LOG_WARN << "Ignoring ANSWER for seqNum " << j["seqNum"].get<int>() << " (expected "
-                 << offer_seq_num_ << ")";
-        return;
-      }
       NegotiatedSessionParams params;
-      const bool ok =
-          MirroringNegotiator::ParseAnswerJson(payload, video_keys_, audio_keys_, params);
-      std::lock_guard<std::mutex> lk(cv_mutex_);
-      if (answer_received_ || answer_failed_) {
-        return;
-      }
-      if (ok) {
-        negotiated_params_ = params;
-        answer_received_ = true;
-      } else {
-        answer_failed_ = true;  // fail fast instead of waiting out the answer timeout
+      {
+        // The offer number and the stream keys belong to the same negotiation
+        // record as negotiated_params_, and NegotiateControlPlane() rewrites
+        // them from the adaptation thread on a reconnect, so the whole record
+        // is read under the lock that publishes it.
+        std::lock_guard<std::mutex> lk(cv_mutex_);
+        if (answer_received_ || answer_failed_) {
+          return;
+        }
+        // An ANSWER for some other OFFER (stale, or a duplicate after a
+        // reconnect) must not be taken as the reply to the one we just sent.
+        if (j.contains("seqNum") && j["seqNum"].is_number_integer() &&
+            j["seqNum"].get<int>() != offer_seq_num_) {
+          LOG_WARN << "Ignoring ANSWER for seqNum " << j["seqNum"].get<int>() << " (expected "
+                   << offer_seq_num_ << ")";
+          return;
+        }
+        if (MirroringNegotiator::ParseAnswerJson(payload, video_keys_, audio_keys_, params)) {
+          negotiated_params_ = params;
+          answer_received_ = true;
+        } else {
+          answer_failed_ = true;  // fail fast instead of waiting out the answer timeout
+        }
       }
       cv_.notify_all();
     } else if (type == "GET_STATUS") {
@@ -1934,6 +2181,7 @@ StreamStats CastSession::GetStats() const {
   }
   if (auto cap = DisplayCapture()) {
     s.capture_backend = cap->BackendName();
+    s.capture_skipped = cap->GetCaptureSkipped();
   }
   s.device_name = target_device_.name;
   s.device_ip = target_device_.ip_address;

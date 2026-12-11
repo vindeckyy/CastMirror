@@ -22,7 +22,6 @@ namespace CastMirror.Services
 
         private static Mutex? _mutex;
         private static EventWaitHandle? _activateEvent;
-        private static bool _isPrimary;
 
         /// <summary>
         /// Attempts to claim the single-instance slot.
@@ -33,6 +32,20 @@ namespace CastMirror.Services
         /// </returns>
         public static bool TryAcquire()
         {
+            // Created before the mutex, so any second launch that can see the
+            // mutex also has an event to signal. Creation is idempotent;
+            // Release disposes the handle either way.
+            try
+            {
+                _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
+            }
+            catch (Exception ex)
+            {
+                // No event means a second launch cannot wake this one, but the
+                // single-instance guard itself still works.
+                LogService.Log($"[single-instance] activation event unavailable: {ex.Message}");
+            }
+
             try
             {
                 // createdNew is true only for the process that creates the named
@@ -40,10 +53,6 @@ namespace CastMirror.Services
                 _mutex = new Mutex(initiallyOwned: true, MutexName, out bool createdNew);
                 if (createdNew)
                 {
-                    _isPrimary = true;
-                    // Created here, before any window exists, so a second launch
-                    // that races startup still has something to signal.
-                    _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
                     return true;
                 }
                 _mutex.Dispose();
@@ -55,7 +64,6 @@ namespace CastMirror.Services
                 // If the mutex cannot be created at all (locked-down profile, a
                 // leftover object), launching beats refusing to run at all.
                 LogService.Log($"[single-instance] guard unavailable, continuing: {ex.Message}");
-                _isPrimary = true;
                 return true;
             }
         }
@@ -107,9 +115,6 @@ namespace CastMirror.Services
             };
             listener.Start();
         }
-
-        /// <summary>True when this process owns the single-instance slot.</summary>
-        public static bool IsPrimary => _isPrimary;
 
         /// <summary>Releases the slot. Safe to call more than once.</summary>
         public static void Release()

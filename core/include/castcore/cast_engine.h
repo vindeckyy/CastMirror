@@ -49,6 +49,9 @@ class CastEngine {
                     const SessionOptions& options);
 
   bool StartCastingLastDevice();
+  // Same as above with CLI/GUI overrides layered over the saved config, for a
+  // front-end that only overrides what the user typed this run.
+  bool StartCastingLastDevice(const SessionOverrides& overrides);
   void StopCasting();
 
   void SetLiveVideoBitrateKbps(uint32_t kbps);

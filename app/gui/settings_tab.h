@@ -1,7 +1,6 @@
 #ifndef CASTMIRROR_GUI_SETTINGS_TAB_H_
 #define CASTMIRROR_GUI_SETTINGS_TAB_H_
 
-#include <adwaita.h>
 #include <gtk/gtk.h>
 #include "castcore/types.h"
 

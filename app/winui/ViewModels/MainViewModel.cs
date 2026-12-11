@@ -110,7 +110,6 @@ namespace CastMirror.ViewModels
         public int Kind { get; set; }
         public int Id { get; set; }
         public string Name { get; set; } = string.Empty;
-        public string Detail { get; set; } = string.Empty;
         public override string ToString() => Name;
     }
 
@@ -266,7 +265,6 @@ namespace CastMirror.ViewModels
             }
         }
 
-        public bool HasDevices => Devices.Count > 0;
         public bool IsLiveVisible => IsStreaming;
         public bool IsSearchingVisible => Devices.Count == 0 && !IsSessionActive && !NoDevicesFound;
         public bool CanToggleCast => !CastPending && (IsSessionActive || (SelectedDevice != null && SelectedSource != null));
@@ -282,7 +280,6 @@ namespace CastMirror.ViewModels
         /// </summary>
         private void NotifyDeviceListChanged()
         {
-            OnPropertyChanged(nameof(HasDevices));
             OnPropertyChanged(nameof(IsSearchingVisible));
             OnPropertyChanged(nameof(PreviewTitle));
             OnPropertyChanged(nameof(DeviceCountText));
@@ -803,6 +800,11 @@ namespace CastMirror.ViewModels
 
         private async Task StartCastAsync()
         {
+            // A stop/start chain can resume in a later dispatcher turn after the
+            // previous operation cleared CastPending; the loser of that race
+            // becomes a no-op instead of a second native start.
+            if (CastPending) return;
+
             DeviceItem? device = SelectedDevice;
             SourceItem? source = SelectedSource;
             if (device == null)
@@ -900,8 +902,7 @@ namespace CastMirror.ViewModels
                     {
                         Kind = (int)CastMirrorSourceKind.Monitor,
                         Id = display.Id,
-                        Name = name,
-                        Detail = $"{display.Width}x{display.Height} @ {display.RefreshRate}Hz"
+                        Name = name
                     });
                 }
 
@@ -915,8 +916,7 @@ namespace CastMirror.ViewModels
                         {
                             Kind = (int)CastMirrorSourceKind.Window,
                             Id = window.Id,
-                            Name = string.IsNullOrWhiteSpace(window.Title) ? Localizer.Format("Window {0}", window.Id) : window.Title,
-                            Detail = string.IsNullOrWhiteSpace(window.AppClass) ? Localizer.T("Window") : window.AppClass
+                            Name = string.IsNullOrWhiteSpace(window.Title) ? Localizer.Format("Window {0}", window.Id) : window.Title
                         });
                     }
                 }
@@ -1653,33 +1653,6 @@ namespace CastMirror.ViewModels
             SelectedDevice = existing;
             StatusMessage = Localizer.Format("Added {0}.", address);
             return true;
-        }
-
-        /// <summary>Re-reads the engine configuration (external edits, settings window reload).</summary>
-        public void ReloadSettings()
-        {
-            if (!_nativeAvailable) return;
-            try
-            {
-                Settings = SettingsService.Load();
-                _settingsLoaded = true;
-            }
-            catch (Exception ex)
-            {
-                // Keep the previous Settings: persisting this default DTO would
-                // overwrite the user's engine configuration (see Load remarks).
-                _settingsLoaded = false;
-                ErrorMessage = $"Could not load settings: {ex.Message}";
-                LogError(ex);
-                return;
-            }
-            _presetIndex = PresetIndexOf(Settings.QualityPreset);
-            OnPropertyChanged(nameof(PresetIndex));
-            _audioEnabled = Settings.AudioEnabled;
-            OnPropertyChanged(nameof(AudioEnabled));
-            OnPropertyChanged(nameof(SteadyFrameRate));
-            OnPropertyChanged(nameof(BitrateCapKbps));
-            OnPropertyChanged(nameof(BitrateCapText));
         }
 
         private void LoadSettings()

@@ -9,8 +9,13 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -59,6 +64,13 @@ bool SoftwareEncodeForced() {
   return ConfigStore::Instance().Get().force_software_encode;
 }
 
+// NVENC is tried before VAAPI when it opens. This env keeps the old AMD/Intel
+// preference for machines where the dGPU is slower or must stay asleep.
+bool PreferVaapi() {
+  const char* env = std::getenv("CASTMIRROR_PREFER_VAAPI");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
 #if !defined(_WIN32)
 // Hybrid-graphics machines expose several render nodes, and libva's autodetect
 // may pick a decode-only node. A common case is an NVIDIA dGPU (which only has
@@ -105,7 +117,6 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     Cleanup();
     // Fresh session: restart the Cast frame id space and RTP clock.
     next_frame_id_ = 0;
-    last_key_frame_id_ = 0;
     rtp_clock_origin_set_ = false;
     return InitEncoder(config, /*allow_vaapi=*/!SoftwareEncodeForced());
   }
@@ -114,7 +125,6 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     // Adaptive ladder size/fps change: frame ids and the RTP clock origin
     // must survive the reopen or the receiver waits on a hole forever.
     const uint32_t saved_frame_id = next_frame_id_;
-    const uint32_t saved_key_id = last_key_frame_id_;
     const std::chrono::steady_clock::time_point saved_origin = rtp_clock_origin_;
     const bool saved_origin_set = rtp_clock_origin_set_;
 
@@ -128,7 +138,6 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       return false;
     }
     next_frame_id_ = saved_frame_id;
-    last_key_frame_id_ = saved_key_id;
     rtp_clock_origin_ = saved_origin;
     rtp_clock_origin_set_ = saved_origin_set;
     return true;
@@ -166,9 +175,10 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       // and avoid the BGRA shadow copy. This keeps 0 extra GPU copies (no
       // GpuProcessor BGRx->NV12 + av_hwframe_transfer_data). SW fallback remains
       // via the regular BGRA path below, and cursor plane is handled separately.
-      if (frame.is_dmabuf && frame.dmabuf_fd >= 0 && frame.width > 0 && frame.height > 0 &&
-          frame.dmabuf_stride > 0) {
+      if (!dmabuf_import_failed_ && frame.is_dmabuf && frame.dmabuf_fd >= 0 &&
+          frame.width > 0 && frame.height > 0 && frame.dmabuf_stride > 0) {
         bool dmabuf_mapped = false;
+        int dmabuf_map_err = AVERROR_UNKNOWN;
         AVFrame* drm_frame = nullptr;
         AVBufferRef* drm_desc_ref = nullptr;
         do {
@@ -233,12 +243,20 @@ class FFmpegVideoEncoder : public IVideoEncoder {
           drm_frame->data[0] = reinterpret_cast<uint8_t*>(desc);
 
           av_frame_unref(hw_frame_);
+          // av_frame_unref() resets format to AV_PIX_FMT_NONE, and av_hwframe_map()
+          // only dispatches to the VAAPI map_to() callback when the destination
+          // format matches the frames context. Leaving it unset made every map
+          // return AVERROR(ENOSYS), so this whole branch could never succeed.
+          hw_frame_->format = AV_PIX_FMT_VAAPI;
+          hw_frame_->width = codec_ctx_->width;
+          hw_frame_->height = codec_ctx_->height;
           hw_frame_->hw_frames_ctx = av_buffer_ref(hw_frames_ctx_);
           // Zero-copy map DRM PRIME -> VAAPI (hw_frames_ctx_ is AV_HWDEVICE_TYPE_VAAPI)
           // 0 extra GPU copies when the driver can map directly.
           int map_ret = av_hwframe_map(hw_frame_, drm_frame, AV_HWFRAME_MAP_READ);
           av_frame_free(&drm_frame);
           if (map_ret < 0) {
+            dmabuf_map_err = map_ret;
             av_frame_unref(hw_frame_);
             break;
           }
@@ -271,14 +289,30 @@ class FFmpegVideoEncoder : public IVideoEncoder {
           // Successfully sent via zero-copy, proceed to receive packet (below)
           // Skip the BGRA->NV12 + transfer path
         } else {
+          // The import is not going to work for this context (driver cannot map
+          // DRM PRIME, or the descriptor was rejected). Say so once and stop
+          // retrying: a per-frame retry used to turn this into a silent 100%
+          // frame drop for the whole session.
+          if (!dmabuf_import_failed_) {
+            dmabuf_import_failed_ = true;
+            char err_buf[256];
+            av_strerror(dmabuf_map_err, err_buf, sizeof(err_buf));
+            if (frame.data.empty()) {
+              LOG_ERROR << "VAAPI cannot import the captured DMA-BUF (" << err_buf
+                        << ") and the frame carries no CPU copy, so nothing can be encoded "
+                           "on this path; disabling the zero-copy import for this session";
+            } else {
+              LOG_WARN << "VAAPI cannot import the captured DMA-BUF (" << err_buf
+                       << "); using the capturer's CPU copy for the rest of the session";
+            }
+          }
           // SW fallback: dmabuf import failed, try to use BGRA path if data available
           // If frame.data is empty we cannot encode – treat as dropped frame but
           // keep capture pipeline alive (return false to let caller increment frame id).
           if (frame.data.empty()) {
-            LOG_WARN << "DMA-BUF VAAPI import failed, no BGRA fallback data – dropping frame";
-            // Try software fallback by not using VAAPI for this frame: fall back to
-            // sw conversion if we have mapped data (not in this branch)
-            // For now drop and request keyframe to resync
+            // Nothing to encode, and no log line per frame: the import failure
+            // was already reported above. Keep the keyframe request so the first
+            // frame that does arrive starts a fresh dependency chain.
             force_keyframe_ = true;
             return false;
           }
@@ -400,6 +434,12 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       }
     }
 
+    // Exactly one packet is expected per submitted frame. Every backend here is
+    // configured zero-delay (max_b_frames=0, bf=0/delay=0, async_depth=1,
+    // lag-in-frames=0) and the frame id/RTP timestamp stamped below come from
+    // this call, so a backend that buffered a frame would emit it under the
+    // following frame's identity. A delayed backend needs a real drain
+    // (IVideoEncoder::Flush()) before that contract can be relaxed.
     int ret = avcodec_receive_packet(codec_ctx_, av_packet_);
     if (ret < 0) {
       char err_buf[256];
@@ -415,9 +455,6 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     bool is_key = (av_packet_->flags & AV_PKT_FLAG_KEY) != 0;
     if (want_key && !is_key) {
       LOG_WARN << "Forced IDR/PLI did not produce a keyframe (frame " << current_fid << ")";
-    }
-    if (is_key) {
-      last_key_frame_id_ = current_fid;
     }
 
     out_encoded_frame.dependency =
@@ -439,18 +476,33 @@ class FFmpegVideoEncoder : public IVideoEncoder {
   void ForceKeyFrame() override { force_keyframe_ = true; }
 
   void SetBitrate(uint32_t bitrate_kbps) override {
+    if (use_vaapi_ || use_nvenc_) {
+      // vaapi_encode and nvenc build their rate control inside avcodec_open2()
+      // and never re-read avctx->bit_rate afterwards, and no private option on
+      // either encoder changes it live ("b" is an AVCodecContext option, not
+      // reachable through priv_data). Writing the fields alone would leave the
+      // stream at its startup rate while config_, GetConfig() and the
+      // "Adaptive encode" log all reported the new one -- the exact silent
+      // no-op that stalls the adaptive ladder. Reopening is the only honest
+      // retarget; Reconfigure() keeps the frame id space and the RTP clock
+      // origin and falls back to software if the reopen fails.
+      VideoEncoderConfig cfg = config_;
+      cfg.bitrate_kbps = bitrate_kbps;
+      if (!Reconfigure(cfg)) {
+        LOG_ERROR << "Hardware encoder could not retarget to " << bitrate_kbps
+                  << " kbps; the video pipeline has no usable encoder left";
+      }
+      return;
+    }
     config_.bitrate_kbps = bitrate_kbps;
     if (codec_ctx_) {
+      // libx264/libvpx re-read the rate-control fields per frame, so a live
+      // session can be retargeted without a reopen.
       int fps = std::max(config_.framerate, 1);
       int64_t bps = static_cast<int64_t>(bitrate_kbps) * 1000;
       codec_ctx_->bit_rate = bps;
       codec_ctx_->rc_max_rate = bps;
       codec_ctx_->rc_buffer_size = static_cast<int>(std::min<int64_t>(bps * 8 / fps, INT_MAX));
-      if (use_vaapi_) {
-        // h264_vaapi honors the generic bit_rate above; "b" exists on some
-        // FFmpeg builds — an AVERROR_OPTION_NOT_FOUND here is expected.
-        av_opt_set_int(codec_ctx_->priv_data, "b", bps, AV_OPT_SEARCH_CHILDREN);
-      }
     }
   }
 
@@ -458,7 +510,14 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     if (fps <= 0) return;
     config_.framerate = fps;
     if (codec_ctx_) {
-      codec_ctx_->framerate = {fps, 1};
+      // Same problem as the bitrate: no backend re-reads avctx->framerate per
+      // frame, so a field write would leave the live encoder at its startup
+      // rate. Go through the reopen path, which preserves frame ids and the
+      // RTP clock origin.
+      VideoEncoderConfig cfg = config_;
+      if (!Reconfigure(cfg)) {
+        LOG_ERROR << "Encoder could not retarget to " << fps << " fps";
+      }
     }
   }
 
@@ -480,6 +539,18 @@ class FFmpegVideoEncoder : public IVideoEncoder {
   bool InitEncoder(const VideoEncoderConfig& config, bool allow_vaapi) {
     config_ = config;
 
+#if !defined(_WIN32)
+    // Prefer the discrete GPU's NVENC when it is usable. On hybrid laptops the
+    // AMD/Intel iGPU is the display engine, but its VCN can miss the 1080p60
+    // budget that the Turing/Ampere NVENC clears.
+    if (config_.codec == VideoCodec::kH264 && allow_vaapi && !PreferVaapi()) {
+      if (TryInitNvenc()) {
+        return true;
+      }
+      Cleanup();
+      config_ = config;
+    }
+#endif
     if (config_.codec == VideoCodec::kH264 && allow_vaapi && TryInitVaapi()) {
       return true;
     }
@@ -496,6 +567,111 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     }
     return InitSoftware();
   }
+
+#if !defined(_WIN32)
+  bool TryInitNvenc() {
+    // The FFmpeg build can carry h264_nvenc without an NVIDIA GPU or driver.
+    // Check the device first so a machine with only an iGPU is not spammed with
+    // a CUDA error every session.
+    if (access("/dev/nvidia0", R_OK | W_OK) != 0) {
+      return false;
+    }
+    const AVCodec* codec = avcodec_find_encoder_by_name("h264_nvenc");
+    if (!codec) {
+      return false;
+    }
+    codec_ctx_ = avcodec_alloc_context3(codec);
+    if (!codec_ctx_) return false;
+
+    codec_ctx_->width = config_.width & ~1;
+    codec_ctx_->height = config_.height & ~1;
+    codec_ctx_->time_base = {1, 90000};
+    codec_ctx_->framerate = {config_.framerate, 1};
+    codec_ctx_->pix_fmt = AV_PIX_FMT_YUV420P;
+    codec_ctx_->colorspace = AVCOL_SPC_BT709;
+    codec_ctx_->color_primaries = AVCOL_PRI_BT709;
+    codec_ctx_->color_trc = AVCOL_TRC_BT709;
+    codec_ctx_->color_range = AVCOL_RANGE_MPEG;
+    codec_ctx_->bit_rate = static_cast<int64_t>(config_.bitrate_kbps) * 1000;
+    codec_ctx_->rc_max_rate = codec_ctx_->bit_rate;
+    const int fps = std::max(config_.framerate, 1);
+    codec_ctx_->rc_buffer_size = static_cast<int>(codec_ctx_->bit_rate * 8 / fps);
+    const int recovery_fps = std::max(config_.framerate, 1);
+    codec_ctx_->gop_size =
+        config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
+    codec_ctx_->max_b_frames = 0;
+    codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    codec_ctx_->slices = config_.slices > 0 ? config_.slices : 4;
+    codec_ctx_->profile = AV_PROFILE_H264_HIGH;
+    codec_ctx_->level = 42;
+    // profile/level live in the config as strings; h264_nvenc takes both as
+    // named ints, so this is the only way a non-default value can reach the
+    // encoder. The High/4.2 pair above stays as the fallback if either name
+    // does not resolve.
+    av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+    av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
+
+    av_opt_set(codec_ctx_->priv_data, "preset", "p4", 0);
+    av_opt_set(codec_ctx_->priv_data, "tune", "ll", 0);
+    av_opt_set(codec_ctx_->priv_data, "rc", "cbr", 0);
+    av_opt_set_int(codec_ctx_->priv_data, "zerolatency", 1, 0);
+    av_opt_set_int(codec_ctx_->priv_data, "delay", 0, 0);
+    av_opt_set_int(codec_ctx_->priv_data, "rc-lookahead", 0, 0);
+    av_opt_set_int(codec_ctx_->priv_data, "bf", 0, 0);
+    av_opt_set_int(codec_ctx_->priv_data, "g", codec_ctx_->gop_size, 0);
+    av_opt_set_int(codec_ctx_->priv_data, "forced-idr", 1, 0);
+    av_opt_set_int(codec_ctx_->priv_data, "slices", codec_ctx_->slices, 0);
+    // h264_nvenc spells the rolling refresh with a dash and therefore did not
+    // see the intra_refresh the config asked for (h264_vaapi has no equivalent
+    // option at all), so every GOP ended in a real IDR.
+    av_opt_set_int(codec_ctx_->priv_data, "intra-refresh", config_.intra_refresh ? 1 : 0, 0);
+
+    int ret = avcodec_open2(codec_ctx_, codec, nullptr);
+    if (ret < 0) {
+      char err[256];
+      av_strerror(ret, err, sizeof(err));
+      LOG_WARN << "NVENC unavailable: " << err
+               << " (check that the loaded nvidia module matches the userspace driver)";
+      Cleanup();
+      return false;
+    }
+
+    av_frame_ = av_frame_alloc();
+    if (!av_frame_) {
+      Cleanup();
+      return false;
+    }
+    av_frame_->format = codec_ctx_->pix_fmt;
+    av_frame_->width = codec_ctx_->width;
+    av_frame_->height = codec_ctx_->height;
+    if (av_frame_get_buffer(av_frame_, 32) < 0) {
+      Cleanup();
+      return false;
+    }
+    av_packet_ = av_packet_alloc();
+    if (!av_packet_) {
+      Cleanup();
+      return false;
+    }
+    // The encoder is opened at codec_ctx_->width/height (config rounded down to
+    // even), so the converter must letterbox into that same size: at an odd
+    // config width the old dst no longer fit the AVFrame's linesize and every
+    // frame was rejected by the stride check.
+    if (!gpu_processor_.Initialize(
+            codec_ctx_->width, codec_ctx_->height, codec_ctx_->width, codec_ctx_->height)) {
+      Cleanup();
+      return false;
+    }
+
+    use_vaapi_ = false;
+    use_nvenc_ = true;
+    encoder_name_ = "h264_nvenc";
+    LOG_INFO << "Initialized Video Encoder: h264_nvenc (" << config_.width << "x"
+             << config_.height << " @ " << config_.framerate << "fps, " << config_.bitrate_kbps
+             << " kbps, CBR)";
+    return true;
+  }
+#endif
 
   bool TryInitVaapi() {
 #if defined(_WIN32)
@@ -531,6 +707,11 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     }
     const AVCodec* codec = nullptr;
     const char* codec_name = nullptr;
+    // TryInitVaapi() is only reached for H.264 today (InitEncoder guards on
+    // config_.codec), so the HEVC/VP9/VP8 probes below are scaffolding for
+    // extending hardware codec support, not live paths — and they must stay:
+    // falling through to h264_vaapi for a non-H.264 config would emit a codec
+    // the caller did not ask for.
     if (config_.codec == VideoCodec::kHEVC) {
       codec = avcodec_find_encoder_by_name("hevc_vaapi");
       codec_name = "hevc_vaapi";
@@ -557,8 +738,10 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     AVHWFramesContext* frames = reinterpret_cast<AVHWFramesContext*>(hw_frames_ctx_->data);
     frames->format = AV_PIX_FMT_VAAPI;
     frames->sw_format = AV_PIX_FMT_NV12;
-    frames->width = config_.width;
-    frames->height = config_.height;
+    // Same even rounding as codec_ctx_ below: VAAPI surfaces that disagree with
+    // the codec size reject every av_hwframe_transfer_data.
+    frames->width = config_.width & ~1;
+    frames->height = config_.height & ~1;
     frames->initial_pool_size = 8 + 4;  // pool: in-flight + reordering margin
     if (av_hwframe_ctx_init(hw_frames_ctx_) < 0) {
       av_buffer_unref(&hw_frames_ctx_);
@@ -586,13 +769,14 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     codec_ctx_->rc_max_rate = codec_ctx_->bit_rate;
     int fps = std::max(config_.framerate, 1);
     codec_ctx_->rc_buffer_size = config_.bitrate_kbps * 1000 * 8 / fps;
-    // When intra_refresh is enabled, use a very large GOP to avoid periodic
-    // IDR keyframes (which cause visible blinking every ~1s). The gradual
-    // intra refresh handles error recovery without full IDRs. When intra
-    // refresh is disabled, use a reasonable GOP (e.g. 5s) for recovery.
-    codec_ctx_->gop_size = config_.intra_refresh
-                               ? 10000
-                               : (config_.gop_size > 0 ? config_.gop_size : config_.framerate * 5);
+    // Cap every GOP at two seconds. h264_vaapi has no intra-refresh switch, so
+    // on this backend the cap is a real IDR cadence (libx264 and h264_nvenc use
+    // it as the rolling-refresh cycle instead). The previous 10000 frame keyint
+    // meant a decoder that lost a reference could show a frozen picture for
+    // almost three minutes before the next recoverable frame.
+    const int recovery_fps = std::max(config_.framerate, 1);
+    codec_ctx_->gop_size =
+        config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
     codec_ctx_->max_b_frames = 0;  // 0 B-frames required for Cast display mirroring
     codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codec_ctx_->slices = config_.slices > 0 ? config_.slices : 4;
@@ -602,11 +786,27 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       codec_ctx_->profile = AV_PROFILE_VP9_0;
     } else if (config_.codec == VideoCodec::kH264) {
       codec_ctx_->profile = AV_PROFILE_H264_HIGH;
+      // h264_vaapi resolves both names itself ("high", "4.2"); without this the
+      // config fields were dead on this backend.
+      av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+      av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
     }
     codec_ctx_->hw_frames_ctx = av_buffer_ref(hw_frames_ctx_);
     av_opt_set_int(codec_ctx_->priv_data, "slices", codec_ctx_->slices, 0);
+    // One in-flight frame. Mesa's VCN can leave vaSyncBuffer waiting forever
+    // at teardown with async_depth > 1, which wedges the encode thread and then
+    // StopMediaPipeline behind it.
     av_opt_set_int(codec_ctx_->priv_data, "async_depth", 1, 0);
-    av_opt_set_int(codec_ctx_->priv_data, "intra_refresh", config_.intra_refresh ? 1 : 0, 0);
+    // 7 is the fastest VAAPI quality level (higher is faster). The iGPU needs
+    // it to stay inside 16.7 ms at 1080p60; the bitrate cap, not encoder
+    // quality, is the streaming quality limit here.
+    av_opt_set_int(codec_ctx_->priv_data, "quality", 7, 0);
+    av_opt_set_int(codec_ctx_->priv_data, "rc_mode", 2, 0);  // CBR
+    // No intra_refresh option exists on h264_vaapi (its table is idr_interval,
+    // b_depth, async_depth, low_power, max_frame_size, rc_mode, blbrc, qp,
+    // quality, coder, aud, sei, profile, level), so the previous
+    // av_opt_set_int(..., "intra_refresh", ...) was a silent no-op and
+    // gop_size alone drives the IDR cadence here.
     if (avcodec_open2(codec_ctx_, codec, nullptr) < 0) {
       Cleanup();
       return false;
@@ -631,7 +831,12 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       return false;
     }
 
-    if (!gpu_processor_.Initialize(config_.width, config_.height, config_.width, config_.height)) {
+    // The encoder is opened at codec_ctx_->width/height (config rounded down to
+    // even), so the converter must letterbox into that same size: at an odd
+    // config width the old dst no longer fit the AVFrame's linesize and every
+    // frame was rejected by the stride check.
+    if (!gpu_processor_.Initialize(
+            codec_ctx_->width, codec_ctx_->height, codec_ctx_->width, codec_ctx_->height)) {
       Cleanup();
       return false;
     }
@@ -687,9 +892,11 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     codec_ctx_->color_range = AVCOL_RANGE_MPEG;
     codec_ctx_->bit_rate = static_cast<int64_t>(config_.bitrate_kbps) * 1000;
     codec_ctx_->rc_max_rate = static_cast<int64_t>(config_.bitrate_kbps) * 1000;
-    codec_ctx_->gop_size = config_.intra_refresh
-                               ? 10000
-                               : (config_.gop_size > 0 ? config_.gop_size : config_.framerate * 5);
+    // See the VAAPI path: two seconds is the recovery ceiling, as either a
+    // rolling intra-refresh cycle (x264) or a normal IDR interval.
+    const int recovery_fps = std::max(config_.framerate, 1);
+    codec_ctx_->gop_size =
+        config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
     codec_ctx_->max_b_frames = 0;  // 0 B-frames required for Cast display mirroring
     codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codec_ctx_->slices = config_.slices > 0 ? config_.slices : 4;
@@ -705,6 +912,7 @@ class FFmpegVideoEncoder : public IVideoEncoder {
         av_opt_set(codec_ctx_->priv_data, "tune", "zerolatency", 0);
       }
       av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+      av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
       av_opt_set(codec_ctx_->priv_data, "repeat-headers", "1", 0);
       av_opt_set(codec_ctx_->priv_data, "intra-refresh", config_.intra_refresh ? "1" : "0", 0);
       av_opt_set(codec_ctx_->priv_data, "forced-idr", "1", 0);
@@ -752,7 +960,12 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       return false;
     }
 
-    if (!gpu_processor_.Initialize(config_.width, config_.height, config_.width, config_.height)) {
+    // The encoder is opened at codec_ctx_->width/height (config rounded down to
+    // even), so the converter must letterbox into that same size: at an odd
+    // config width the old dst no longer fit the AVFrame's linesize and every
+    // frame was rejected by the stride check.
+    if (!gpu_processor_.Initialize(
+            codec_ctx_->width, codec_ctx_->height, codec_ctx_->width, codec_ctx_->height)) {
       Cleanup();
       return false;
     }
@@ -796,6 +1009,8 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       hw_device_ctx_ = nullptr;
     }
     use_vaapi_ = false;
+    use_nvenc_ = false;
+    dmabuf_import_failed_ = false;
     encoder_name_.clear();
   }
 
@@ -808,11 +1023,14 @@ class FFmpegVideoEncoder : public IVideoEncoder {
   AVBufferRef* hw_device_ctx_ = nullptr;
   AVBufferRef* hw_frames_ctx_ = nullptr;
   bool use_vaapi_ = false;
+  bool use_nvenc_ = false;
+  // Set once the VAAPI DRM PRIME import has failed: retrying it per frame only
+  // spams the log, and the capturer's CPU copy path still works.
+  bool dmabuf_import_failed_ = false;
   std::string encoder_name_;
   GpuProcessor gpu_processor_;
 
   uint32_t next_frame_id_ = 0;
-  uint32_t last_key_frame_id_ = 0;
   std::atomic<bool> force_keyframe_{false};
   std::chrono::steady_clock::time_point rtp_clock_origin_{};
   bool rtp_clock_origin_set_ = false;
@@ -1012,6 +1230,75 @@ std::unique_ptr<IVideoEncoder> VideoEncoderFactory::Create(VideoCodec codec) {
       return std::make_unique<CodecFallbackEncoder>(MakeH264Backend());
   }
   return nullptr;
+}
+
+namespace {
+
+// One process-lifetime worker, deliberately leaked rather than held in a
+// function-local static object: CastEngine is itself a function-local static,
+// so a session can be destroyed during static destruction, and posting into a
+// queue that was already destroyed would be worse than leaking the queue.
+class EncoderReleaseQueue {
+ public:
+  static EncoderReleaseQueue& Instance() {
+    static EncoderReleaseQueue* queue = new EncoderReleaseQueue();
+    return *queue;
+  }
+
+  void Post(std::unique_ptr<IVideoEncoder> encoder) {
+    // Spawned under the lock: two concurrent posts could otherwise both see a
+    // non-joinable worker_ and assign over a live thread, and assigning to a
+    // joinable std::thread calls std::terminate. The new thread only blocks on
+    // mutex_ until this call releases it.
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_.push_back(std::move(encoder));
+    if (!worker_.joinable()) worker_ = std::thread([this] { Run(); });
+    cv_.notify_one();
+  }
+
+  void Drain(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                      [this] { return pending_.empty() && !busy_; });
+  }
+
+ private:
+  void Run() {
+    for (;;) {
+      std::unique_ptr<IVideoEncoder> encoder;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return !pending_.empty(); });
+        encoder = std::move(pending_.front());
+        pending_.pop_front();
+        busy_ = true;
+      }
+      encoder.reset();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        busy_ = false;
+        if (pending_.empty()) idle_cv_.notify_all();
+      }
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::condition_variable idle_cv_;
+  std::deque<std::unique_ptr<IVideoEncoder>> pending_;
+  std::thread worker_;
+  bool busy_ = false;
+};
+
+}  // namespace
+
+void ReleaseEncoderLater(std::unique_ptr<IVideoEncoder> encoder) {
+  if (!encoder) return;
+  EncoderReleaseQueue::Instance().Post(std::move(encoder));
+}
+
+void DrainEncoderReleases(int timeout_ms) {
+  EncoderReleaseQueue::Instance().Drain(timeout_ms);
 }
 
 }  // namespace castcore

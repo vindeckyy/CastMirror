@@ -34,9 +34,6 @@ namespace CastMirror.Services
         [DllImport("comctl32.dll")]
         private static extern IntPtr DefSubclassProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
 
-        /// <summary>The bindings, for the Settings text. Ctrl+Alt+C, F and M.</summary>
-        public const string Description = "Ctrl+Alt+C starts or stops the cast, Ctrl+Alt+F freezes the picture, Ctrl+Alt+M mutes the TV.";
-
         private static readonly UIntPtr SubclassId = (UIntPtr)0xCA57;
 
         private readonly IntPtr _hwnd;

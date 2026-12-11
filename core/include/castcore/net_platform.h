@@ -22,8 +22,9 @@ struct IPv4Interface {
 };
 
 // Enumerate all local IPv4 interfaces (cross-platform: getifaddrs on POSIX,
-// GetAdaptersAddresses on Windows). Interfaces that are down or lack an
-// IPv4 unicast address are included with is_up=false so callers can filter.
+// GetAdaptersAddresses on Windows). Interfaces without an IPv4 unicast address
+// are skipped; a listed interface that is not up gets is_up=false. On Windows
+// is_up also requires the adapter to be multicast-capable.
 std::vector<IPv4Interface> EnumerateIPv4Interfaces();
 
 // Returns the local IPv4 address that would be used to reach `target_ip`

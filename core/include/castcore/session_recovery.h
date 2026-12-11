@@ -4,7 +4,6 @@
 #include "castcore/types.h"
 #include <chrono>
 #include <atomic>
-#include <functional>
 #include <mutex>
 #include <string>
 

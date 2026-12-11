@@ -3,6 +3,7 @@
 #include "castcore/logger.h"
 #include "castcore/config.h"
 #include "castcore/latency_hud.h"
+#include "castcore/thread_util.h"
 #include "castcore/display_capture_wgc.h"
 #include <chrono>
 #include <cstring>
@@ -61,8 +62,10 @@ class SyntheticDisplayCapture : public IDisplayCapture {
     target_fps_.store(target_fps > 0 ? target_fps : 60);
     active_source_ = source;
     if (source.IsWindow() && source.width > 0 && source.height > 0) {
-      win_w_ = source.width & ~1;
-      win_h_ = source.height & ~1;
+      // The render loop indexes frame_buffer with the window geometry, so clip
+      // it to the canvas the frame was allocated from.
+      win_w_ = std::min(source.width, width_) & ~1;
+      win_h_ = std::min(source.height, height_) & ~1;
     } else {
       // Monitor (or window with no geometry): use the full synthetic frame.
       win_w_ = 0;
@@ -76,10 +79,14 @@ class SyntheticDisplayCapture : public IDisplayCapture {
   }
 
   void Stop() override {
-    if (!running_.exchange(false)) return;
-    if (capture_thread_.joinable()) {
-      capture_thread_.join();
-    }
+    running_.store(false);
+    // A frame callback runs on the capture thread, so a callback that calls
+    // Stop() re-enters this function; joining self would throw. Leave the join
+    // to the next Stop() (the destructor always runs one) so a joinable thread
+    // object is never left behind for ~std::thread to abort on.
+    if (!capture_thread_.joinable()) return;
+    if (capture_thread_.get_id() == std::this_thread::get_id()) return;
+    capture_thread_.join();
   }
 
   bool IsCapturing() const override { return running_.load(); }
@@ -349,7 +356,7 @@ std::vector<WindowInfo> EnumerateX11Windows(Display* d) {
                              &nitems,
                              &bytes_after,
                              &prop_data) == Success) {
-        if (prop_data && nitems > 0) {
+        if (prop_data && nitems > 0 && actual_format == 32) {
           Atom* types = reinterpret_cast<Atom*>(prop_data);
           bool skip = false;
           for (unsigned long i = 0; i < nitems; ++i) {
@@ -412,17 +419,15 @@ std::vector<WindowInfo> EnumerateX11Windows(Display* d) {
     // display name, but clean it up: strip common noise like "python3",
     // "electron", etc. so the title is the primary identifier.
     std::string app_class;
-    std::string res_name;
     XClassHint ch;
     if (XGetClassHint(d, w, &ch)) {
       if (ch.res_class) {
         app_class = ch.res_class;
         XFree(ch.res_class);
       }
-      if (ch.res_name) {
-        res_name = ch.res_name;
-        XFree(ch.res_name);
-      }
+      // res_name is the per-instance name and is redundant next to res_class;
+      // it is only freed here.
+      if (ch.res_name) XFree(ch.res_name);
     }
 
     // If the app class is a generic runtime (python, electron, etc.), it's
@@ -522,7 +527,7 @@ std::vector<WindowInfo> EnumerateX11Windows(Display* d) {
                                                    &nitems,
                                                    &bytes_after,
                                                    &prop_data) == Success) {
-          if (prop_data && nitems >= 1) {
+          if (prop_data && nitems >= 1 && actual_format == 32) {
             long state_val = reinterpret_cast<long*>(prop_data)[0];
             is_normal = (state_val == 1);  // NormalState
           }
@@ -546,10 +551,55 @@ std::vector<WindowInfo> EnumerateX11Windows(Display* d) {
 thread_local int g_x11_last_error_code = 0;
 thread_local unsigned long g_x11_last_error_resource = 0;
 
+// XSetErrorHandler is per-process, not per-connection, so this handler also
+// receives the errors of every other X client in the process — in the GUI that
+// is GDK's gdk_x_error, which is what gdk_x11_display_error_trap_push/pop()
+// relies on. Remember the handler we replace and put it back when the last user
+// releases it; leaving ours installed would silently disable GDK's error traps
+// for the rest of the process. The count is refcounted because the engine
+// enumerates displays on a throwaway connection while a cast is already running.
+static std::mutex g_x11_error_handler_mutex;
+static XErrorHandler g_x11_prev_error_handler = nullptr;
+static int g_x11_error_handler_users = 0;
+static std::atomic<bool> g_x11_error_reported{false};
+
 static int X11QuietErrorHandler(Display* d, XErrorEvent* ev) {
+  (void)d;
   g_x11_last_error_code = ev->error_code;
   g_x11_last_error_resource = ev->resourceid;
+  // Swallowing these silently turned a failed XShmAttach or a dead drawable
+  // into invisible state divergence. Report the first one of each installed
+  // session; a connection that is truly gone would otherwise flood the log.
+  if (!g_x11_error_reported.exchange(true)) {
+    LOG_WARN << "X11 error " << static_cast<int>(ev->error_code) << " on resource 0x" << std::hex
+             << ev->resourceid << std::dec << " handled without aborting";
+  }
   return 0;
+}
+
+// Install the quiet handler for the lifetime of one connection; `owner` records
+// that this caller holds a reference, so a Stop() on a capturer that never
+// installed cannot release a handler another capturer is still relying on.
+// Every install needs a matching RestoreX11QuietErrorHandler().
+static void InstallX11QuietErrorHandler(bool& owner) {
+  if (owner) return;
+  std::lock_guard<std::mutex> lock(g_x11_error_handler_mutex);
+  if (g_x11_error_handler_users++ == 0) {
+    g_x11_prev_error_handler = XSetErrorHandler(X11QuietErrorHandler);
+    g_x11_error_reported.store(false);
+  }
+  owner = true;
+}
+
+static void RestoreX11QuietErrorHandler(bool& owner) {
+  if (!owner) return;
+  owner = false;
+  std::lock_guard<std::mutex> lock(g_x11_error_handler_mutex);
+  if (g_x11_error_handler_users == 0) return;
+  if (--g_x11_error_handler_users == 0) {
+    XSetErrorHandler(g_x11_prev_error_handler);
+    g_x11_prev_error_handler = nullptr;
+  }
 }
 
 // Native X11 Capturer for Linux: XRandR per-monitor crop, MIT-SHM fast path,
@@ -571,13 +621,24 @@ class X11DisplayCapture : public IDisplayCapture {
       LOG_WARN << "Cannot open X11 Display, falling back to Synthetic Capturer";
       return false;
     }
-    XSetErrorHandler(X11QuietErrorHandler);
+    InstallX11QuietErrorHandler(error_handler_held_);
+    // The whole pipeline publishes X11 pixels as 32 bpp BGRA; a 16-bpp server
+    // would have every frame rejected further down, so refuse here instead.
+    if (!VisualIsBgra32()) {
+      XCloseDisplay(display_);
+      display_ = nullptr;
+      RestoreX11QuietErrorHandler(error_handler_held_);
+      return false;
+    }
     target_fps_.store(target_fps > 0 ? target_fps : 60);
     pacer_.Reset(std::chrono::steady_clock::now());
     pacer_.SetTargetFps(target_fps_.load());
     root_window_ = DefaultRootWindow(display_);
     target_window_ = 0;  // monitor mode: capture from root
-    active_source_ = CaptureSource{CaptureSourceKind::kMonitor, display_id, ""};
+    {
+      std::lock_guard<std::mutex> lock(source_mutex_);
+      active_source_ = CaptureSource{CaptureSourceKind::kMonitor, display_id, ""};
+    }
 
     auto displays = EnumerateRandrDisplays(display_);
     if (displays.empty()) {
@@ -605,13 +666,15 @@ class X11DisplayCapture : public IDisplayCapture {
         }
       }
       if (!sel) sel = &displays.front();
-      display_id_ = sel->id;
       crop_x_ = sel->x;
       crop_y_ = sel->y;
       crop_w_ = sel->width & ~1;
       crop_h_ = sel->height & ~1;
-      active_source_ = CaptureSource{
-          CaptureSourceKind::kMonitor, sel->id, sel->name, sel->x, sel->y, crop_w_, crop_h_};
+      {
+        std::lock_guard<std::mutex> lock(source_mutex_);
+        active_source_ = CaptureSource{
+            CaptureSourceKind::kMonitor, sel->id, sel->name, sel->x, sel->y, crop_w_, crop_h_};
+      }
       LOG_INFO << "Capturing monitor '" << sel->name << "' " << crop_w_ << "x" << crop_h_ << " at ("
                << crop_x_ << "," << crop_y_ << ")";
     }
@@ -619,10 +682,12 @@ class X11DisplayCapture : public IDisplayCapture {
       LOG_ERROR << "Display capture dimensions too small: " << crop_w_ << "x" << crop_h_;
       XCloseDisplay(display_);
       display_ = nullptr;
+      RestoreX11QuietErrorHandler(error_handler_held_);
       return false;
     }
 
-    xfixes_ok_ = XFixesQueryExtension(display_, &xfixes_event_base_, &xfixes_error_base_);
+    int fixes_event_base = 0, fixes_error_base = 0;
+    xfixes_ok_ = XFixesQueryExtension(display_, &fixes_event_base, &fixes_error_base);
     shm_ok_ = SetupShm();
     SetupDamage();
 
@@ -636,11 +701,24 @@ class X11DisplayCapture : public IDisplayCapture {
   }
 
   void Stop() override {
+    // A frame callback runs on the capture thread, so a callback that calls
+    // Stop() re-enters this function. It must return before stop_mutex_ is
+    // taken: the other thread may already hold it while parked in join()
+    // waiting for this very thread, which would deadlock, and a thread cannot
+    // join itself. Clearing running_ is enough — the loop leaves on its next
+    // iteration and the outer Stop() (or the destructor) does the teardown.
+    if (capture_thread_.joinable() && capture_thread_.get_id() == std::this_thread::get_id()) {
+      running_.store(false);
+      return;
+    }
     // Two threads can reach Stop (the session and the destructor); the second must wait for the
     // first to finish tearing down instead of racing it.
     std::lock_guard<std::mutex> stop_lock(stop_mutex_);
-    const bool was_running = running_.exchange(false);
-    if (was_running && capture_thread_.joinable()) {
+    running_.store(false);
+    if (capture_thread_.joinable()) {
+      // The loop clears running_ itself when the shared window dies, so the
+      // flag cannot gate the join: a stale joinable thread object is destroyed
+      // at ~X11DisplayCapture and aborts the process.
       capture_thread_.join();
     }
     TeardownDamage();
@@ -654,6 +732,9 @@ class X11DisplayCapture : public IDisplayCapture {
     target_window_ = 0;
     window_root_x_ = 0;
     window_root_y_ = 0;
+    // Hand the process-global handler back to its owner (GDK's error traps in
+    // the GUI) now that this connection is gone.
+    RestoreX11QuietErrorHandler(error_handler_held_);
   }
 
   bool IsCapturing() const override { return running_.load(); }
@@ -661,6 +742,10 @@ class X11DisplayCapture : public IDisplayCapture {
   void SetTargetFps(int fps) override {
     if (fps > 0) {
       target_fps_.store(fps);
+      // The pacer owns the cadence: storing the new rate without retuning it
+      // left the capture at the old rate while the encoder and its VUI claimed
+      // the new one, which the receiver can play at the wrong frame rate.
+      pacer_.SetTargetFps(fps);
     }
   }
 
@@ -670,6 +755,14 @@ class X11DisplayCapture : public IDisplayCapture {
     Display* d = XOpenDisplay(nullptr);
     if (!d) return list;
 
+    // A hotplug, DPMS cycle or resolution change between the RandR round trips
+    // below raises BadRROutput/BadRRCrtc, which Xlib's default handler answers
+    // by exiting the process. This is the first X entry point of a pristine
+    // process (engine display list, capability probe, session start), so the
+    // quiet handler has to be installed here too, not only for window capture.
+    bool handler_held = false;
+    InstallX11QuietErrorHandler(handler_held);
+    g_x11_last_error_code = 0;
     list = EnumerateRandrDisplays(d);
     if (list.empty()) {
       XWindowAttributes attrs{};
@@ -683,7 +776,13 @@ class X11DisplayCapture : public IDisplayCapture {
       info.is_primary = true;
       list.push_back(info);
     }
+    if (g_x11_last_error_code != 0) {
+      // Keep the geometry that did come back: replacing a real multi-monitor
+      // layout with one virtual-screen entry would mis-key the crop rect.
+      LOG_WARN << "RandR enumeration hit an X error; the display list may be incomplete";
+    }
     XCloseDisplay(d);
+    RestoreX11QuietErrorHandler(handler_held);
     return list;
   }
 
@@ -715,9 +814,11 @@ class X11DisplayCapture : public IDisplayCapture {
     EnsureX11Threads();
     Display* d = XOpenDisplay(nullptr);
     if (!d) return list;
-    XSetErrorHandler(X11QuietErrorHandler);
+    bool handler_held = false;
+    InstallX11QuietErrorHandler(handler_held);
     list = EnumerateX11Windows(d);
     XCloseDisplay(d);
+    RestoreX11QuietErrorHandler(handler_held);
     return list;
   }
 
@@ -728,7 +829,10 @@ class X11DisplayCapture : public IDisplayCapture {
     return Start(source.id, target_fps);
   }
 
-  CaptureSource ActiveSource() const override { return active_source_; }
+  CaptureSource ActiveSource() const override {
+    std::lock_guard<std::mutex> lock(source_mutex_);
+    return active_source_;
+  }
 
  private:
   bool StartWindow(const CaptureSource& source, int target_fps) {
@@ -740,14 +844,25 @@ class X11DisplayCapture : public IDisplayCapture {
       return false;
     }
     // Install quiet error handler so BadWindow on invalid IDs doesn't abort.
-    XSetErrorHandler(X11QuietErrorHandler);
+    InstallX11QuietErrorHandler(error_handler_held_);
     g_x11_last_error_code = 0;
+    // The whole pipeline publishes X11 pixels as 32 bpp BGRA; a 16-bpp server
+    // would have every frame rejected further down, so refuse here instead.
+    if (!VisualIsBgra32()) {
+      XCloseDisplay(display_);
+      display_ = nullptr;
+      RestoreX11QuietErrorHandler(error_handler_held_);
+      return false;
+    }
     target_fps_.store(target_fps > 0 ? target_fps : 60);
     pacer_.Reset(std::chrono::steady_clock::now());
     pacer_.SetTargetFps(target_fps_.load());
     root_window_ = DefaultRootWindow(display_);
     target_window_ = static_cast<Window>(static_cast<uint32_t>(source.id));
-    active_source_ = source;
+    {
+      std::lock_guard<std::mutex> lock(source_mutex_);
+      active_source_ = source;
+    }
 
     // Query initial geometry. XGetWindowAttributes returns 0 on failure
     // (including BadWindow), and our error handler prevents abort.
@@ -759,6 +874,7 @@ class X11DisplayCapture : public IDisplayCapture {
       XCloseDisplay(display_);
       display_ = nullptr;
       target_window_ = 0;
+      RestoreX11QuietErrorHandler(error_handler_held_);
       return false;
     }
     crop_x_ = 0;
@@ -770,10 +886,14 @@ class X11DisplayCapture : public IDisplayCapture {
       XCloseDisplay(display_);
       display_ = nullptr;
       target_window_ = 0;
+      RestoreX11QuietErrorHandler(error_handler_held_);
       return false;
     }
-    active_source_.width = crop_w_;
-    active_source_.height = crop_h_;
+    {
+      std::lock_guard<std::mutex> lock(source_mutex_);
+      active_source_.width = crop_w_;
+      active_source_.height = crop_h_;
+    }
     {
       int rx = attrs.x, ry = attrs.y;
       Window dummy = None;
@@ -789,7 +909,8 @@ class X11DisplayCapture : public IDisplayCapture {
     // XComposite redirect so occluded windows still capture correctly.
     SetupComposite();
 
-    xfixes_ok_ = XFixesQueryExtension(display_, &xfixes_event_base_, &xfixes_error_base_);
+    int fixes_event_base = 0, fixes_error_base = 0;
+    xfixes_ok_ = XFixesQueryExtension(display_, &fixes_event_base, &fixes_error_base);
     shm_ok_ = SetupShm();
     SetupDamage();
 
@@ -844,7 +965,10 @@ class X11DisplayCapture : public IDisplayCapture {
   void PollXEvents(bool* out_window_alive, bool* out_has_damage) {
     bool alive = true;
 #if defined(CASTCORE_HAVE_XDAMAGE)
-    bool has_damage = damage_pending_;
+    bool has_damage = false;
+    // Kept apart from has_damage: every event has to be acknowledged, only the
+    // ones that touched the crop may wake the capture up.
+    bool saw_damage_event = false;
     const bool window_mode = (target_window_ != 0);
 #endif
     if (display_) {
@@ -868,8 +992,11 @@ class X11DisplayCapture : public IDisplayCapture {
             if (new_w >= 2 && new_h >= 2 && (new_w != crop_w_ || new_h != crop_h_)) {
               crop_w_ = new_w;
               crop_h_ = new_h;
-              active_source_.width = crop_w_;
-              active_source_.height = crop_h_;
+              {
+                std::lock_guard<std::mutex> lock(source_mutex_);
+                active_source_.width = crop_w_;
+                active_source_.height = crop_h_;
+              }
               ResizeShm(crop_w_, crop_h_);
               LOG_INFO << "Window resized to " << crop_w_ << "x" << crop_h_;
             }
@@ -883,10 +1010,13 @@ class X11DisplayCapture : public IDisplayCapture {
         }
 #if defined(CASTCORE_HAVE_XDAMAGE)
         if (xdamage_ok_ && damage_ && ev.type == damage_event_base_ + XDamageNotify) {
+          // In monitor mode the Damage object watches the root window, so its
+          // region spans the whole virtual screen: this event may describe a
+          // different monitor, and it is still ours to subtract.
+          saw_damage_event = true;
           auto* de = reinterpret_cast<XDamageNotifyEvent*>(&ev);
           if (window_mode) {
             has_damage = true;
-            damage_pending_ = true;
           } else {
             int ax = de->area.x;
             int ay = de->area.y;
@@ -899,7 +1029,6 @@ class X11DisplayCapture : public IDisplayCapture {
             }
             if (intersects) {
               has_damage = true;
-              damage_pending_ = true;
             }
           }
         }
@@ -909,9 +1038,15 @@ class X11DisplayCapture : public IDisplayCapture {
     if (out_window_alive) *out_window_alive = alive;
 #if defined(CASTCORE_HAVE_XDAMAGE)
     if (xdamage_ok_ && display_ && damage_) {
-      if (has_damage) {
+      // XDamageReportNonEmpty reports the empty->non-empty transition of the
+      // region and re-arms only when the client subtracts it. Acknowledging
+      // only the damage that intersected the crop left off-monitor damage
+      // pending forever, which stopped notifications for the whole drawable:
+      // the skip path below then froze the cast with IsCapturing() still true.
+      if (saw_damage_event) {
         XDamageSubtract(display_, damage_, None, None);
-        damage_pending_ = false;
+      }
+      if (has_damage) {
         undamaged_frames_ = 0;
       }
       if (out_has_damage) *out_has_damage = has_damage;
@@ -933,6 +1068,18 @@ class X11DisplayCapture : public IDisplayCapture {
   // --- End window capture support ---
 
  private:
+  // The pipeline publishes the X drawable as-is: CapturedVideoFrame is BGRA and
+  // the cursor blend, the HUD and GpuProcessor all require 4 bytes per pixel,
+  // dropping the frame otherwise. A 16-bpp server (Xvfb, VNC) would lose every
+  // frame one per-frame error at a time, so report the mismatch once here.
+  bool VisualIsBgra32() {
+    const int depth = DefaultDepth(display_, DefaultScreen(display_));
+    if (depth >= 24) return true;
+    LOG_ERROR << "X11 visual depth " << depth << " is not 24/32-bit; CastMirror capture needs a "
+              << "32 bpp BGRA visual";
+    return false;
+  }
+
   bool SetupShm() {
     int major = 0, minor = 0;
     Bool shared_pixel_format = False;
@@ -982,6 +1129,9 @@ class X11DisplayCapture : public IDisplayCapture {
   }
 
   void TeardownShm() {
+    // No member may keep claiming the segment exists: a frame that runs after
+    // the teardown would otherwise call XShmGetImage on a freed image.
+    shm_ok_ = false;
     if (shm_image_) {
       if (display_) XShmDetach(display_, &shm_info_);
       shm_image_->data = nullptr;  // pixel store owned by the shm segment
@@ -1013,7 +1163,6 @@ class X11DisplayCapture : public IDisplayCapture {
     if (!damage_) return false;
     xdamage_ok_ = true;
     undamaged_frames_ = 0;
-    damage_pending_ = false;
     return true;
   }
 
@@ -1026,7 +1175,6 @@ class X11DisplayCapture : public IDisplayCapture {
     damage_event_base_ = 0;
     damage_error_base_ = 0;
     undamaged_frames_ = 0;
-    damage_pending_ = false;
   }
 #else
   bool SetupDamage() { return false; }
@@ -1039,6 +1187,14 @@ class X11DisplayCapture : public IDisplayCapture {
   // screen-relative, so we offset by the window's root-relative position.
   void CompositeCursor(CapturedVideoFrame& vf) {
     if (!xfixes_ok_ || !display_) return;
+    // The blend writes 4-byte BGRA pixels. On a non-32-bpp visual the server's
+    // stride is shorter (16-bpp Xvfb, VNC servers) and the last row would run
+    // past the frame buffer.
+    if (vf.width <= 0 || vf.height <= 0 || vf.stride < vf.width * 4) return;
+    if (vf.data.size() < static_cast<size_t>(vf.height - 1) * static_cast<size_t>(vf.stride) +
+                             static_cast<size_t>(vf.width) * 4) {
+      return;
+    }
     XFixesCursorImage* ci = XFixesGetCursorImage(display_);
     if (!ci) return;
     // Effective origin: in window mode use the window's root position; in
@@ -1190,18 +1346,21 @@ class X11DisplayCapture : public IDisplayCapture {
         }
       }
 
-      const int wait_ms = pacer_.WaitSliceMs(std::chrono::steady_clock::now());
-      if (wait_ms > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
-      } else {
-        std::this_thread::yield();
-      }
+      // Absolute-deadline sleep to the next cadence tick. Sleep-for with the
+      // millisecond-truncated slice woke early, and the loop then spun on
+      // yield() through the sub-millisecond remainder of every 16.7 ms period.
+      // sleep_until does not accumulate deadline error and leaves no busy tail,
+      // so the tick keeps its phase under load without burning a core.
+      const auto wait_now = std::chrono::steady_clock::now();
+      auto wake = pacer_.NextTick();
+      const auto poll_cap = wait_now + std::chrono::milliseconds(100);
+      if (wake > poll_cap) wake = poll_cap;
+      if (wake > wait_now) SleepUntilDeadline(wake);
     }
   }
 
   Display* display_ = nullptr;
   Window root_window_ = 0;
-  int display_id_ = 0;
   // Window capture state: target_window_ != 0 means window mode.
   Window target_window_ = 0;
   int window_root_x_ = 0;  // window's root-relative position (for cursor offset)
@@ -1209,6 +1368,9 @@ class X11DisplayCapture : public IDisplayCapture {
   bool xcomposite_ok_ = false;
   bool show_cursor_ = false;
   CaptureSource active_source_{CaptureSourceKind::kMonitor, 0, ""};
+  // The capture thread rewrites active_source_ geometry on ConfigureNotify
+  // while the session thread reads it through ActiveSource().
+  mutable std::mutex source_mutex_;
   int crop_x_ = 0;
   int crop_y_ = 0;
   int crop_w_ = 0;
@@ -1217,15 +1379,15 @@ class X11DisplayCapture : public IDisplayCapture {
   XImage* shm_image_ = nullptr;
   bool shm_ok_ = false;
   bool xfixes_ok_ = false;
-  int xfixes_event_base_ = 0;
-  int xfixes_error_base_ = 0;
+  // True while this connection holds a reference on the process-global quiet X
+  // error handler (see InstallX11QuietErrorHandler).
+  bool error_handler_held_ = false;
 #if defined(CASTCORE_HAVE_XDAMAGE)
   bool xdamage_ok_ = false;
   int damage_event_base_ = 0;
   int damage_error_base_ = 0;
   Damage damage_ = 0;
   int undamaged_frames_ = 0;
-  bool damage_pending_ = false;
 #else
   bool xdamage_ok_ = false;
 #endif

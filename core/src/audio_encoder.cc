@@ -20,6 +20,11 @@ class OpusAudioEncoder : public IAudioEncoder {
       return false;
     }
     config_ = config;
+    // Only Opus is implemented (see AudioEncoderFactory::Create), so record
+    // what this encoder actually produces: GetConfig() reporting the codec the
+    // caller asked for would let anything that picks a mime type from it label
+    // Opus bytes as, say, AAC.
+    config_.codec = AudioCodec::kOpus;
 
     int error = 0;
     encoder_ = opus_encoder_create(

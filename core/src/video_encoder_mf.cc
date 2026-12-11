@@ -23,10 +23,28 @@ MediaFoundationVideoEncoder::~MediaFoundationVideoEncoder() {
 void MediaFoundationVideoEncoder::Cleanup() {
 #if defined(_WIN32)
   if (mft_) {
-    mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    // Close the stream in MF's order: end of stream first, so the transform is
+    // allowed to finish the pictures it still holds, then drain those through
+    // ProcessOutput (bounded, so a misbehaving MFT cannot hang teardown on the
+    // control thread that calls Reconfigure), then end streaming. Flushing
+    // first, as this used to, discarded the queue before the transform was ever
+    // asked for it.
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    mft_.Reset();
+    for (int drained = 0; drained < 8 && (!async_mft_ || have_output_ > 0); ++drained) {
+      EncodedFrame tail;
+      if (!DrainOutput(tail)) break;
+      if (async_mft_) --have_output_;
+    }
+    mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
   }
+  // MF requires one ShutdownObject per ActivateObject, otherwise the MFT's DLL
+  // stays loaded and locked for the lifetime of the process. Call it before
+  // dropping our reference to the transform.
+  if (activate_) {
+    activate_->ShutdownObject();
+    activate_.Reset();
+  }
+  mft_.Reset();
   codec_api_.Reset();
   gpu_src_w_ = gpu_src_h_ = 0;
   // The reusable buffers belong to the stream that just ended; holding them
@@ -160,9 +178,18 @@ bool HasSpsNal(const uint8_t* d, size_t n) {
 }  // namespace
 
 bool MediaFoundationVideoEncoder::ConfigureMft(IMFActivate* activate) {
+  // One ShutdownObject per ActivateObject. The enumeration loop below tries
+  // several candidates without an intervening Cleanup, and the configure
+  // failure paths return with the transform still activated, so close the
+  // previous attempt here and let the next one (or Cleanup) close this one.
+  if (activate_) {
+    activate_->ShutdownObject();
+    activate_.Reset();
+  }
   mft_.Reset();
   codec_api_.Reset();
   if (FAILED(activate->ActivateObject(IID_PPV_ARGS(&mft_))) || !mft_) return false;
+  activate_ = activate;
   EnableAsyncMode();
 
   // Some MFTs use non-zero stream identifiers.
@@ -230,7 +257,6 @@ bool MediaFoundationVideoEncoder::Initialize(const VideoEncoderConfig& config) {
   config_.width = std::max(2, config_.width & ~1);
   config_.height = std::max(2, config_.height & ~1);
   next_frame_id_ = 0;
-  last_key_frame_id_ = 0;
   rtp_clock_origin_set_ = false;
   is_hardware_ = false;
 
@@ -308,13 +334,11 @@ bool MediaFoundationVideoEncoder::Initialize(const VideoEncoderConfig& config) {
 
 bool MediaFoundationVideoEncoder::Reconfigure(const VideoEncoderConfig& config) {
   uint32_t saved_fid = next_frame_id_;
-  uint32_t saved_key = last_key_frame_id_;
   auto saved_origin = rtp_clock_origin_;
   bool saved_origin_set = rtp_clock_origin_set_;
 
   bool ok = Initialize(config);
   next_frame_id_ = saved_fid;
-  last_key_frame_id_ = saved_key;
   rtp_clock_origin_ = saved_origin;
   rtp_clock_origin_set_ = saved_origin_set;
   return ok;
@@ -368,7 +392,7 @@ bool MediaFoundationVideoEncoder::EnsureInputBuffer() {
   return true;
 }
 
-bool MediaFoundationVideoEncoder::RefreshOutputStreamInfo() {
+void MediaFoundationVideoEncoder::RefreshOutputStreamInfo() {
   have_output_info_ = SUCCEEDED(mft_->GetOutputStreamInfo(output_stream_id_, &output_info_));
   // Assume the MFT provides samples when it will not say: that is the safe
   // default, because a caller-allocated sample on a providing MFT leaks a
@@ -383,7 +407,6 @@ bool MediaFoundationVideoEncoder::RefreshOutputStreamInfo() {
     output_buffer_size_ =
         std::max<DWORD>(output_info_.cbSize, static_cast<DWORD>(config_.width * config_.height));
   }
-  return have_output_info_;
 }
 
 bool MediaFoundationVideoEncoder::EnsureOutputBuffer() {
@@ -414,7 +437,13 @@ bool MediaFoundationVideoEncoder::DrainOutput(EncodedFrame& out_encoded_frame) {
 
   DWORD status = 0;
   HRESULT hr = mft_->ProcessOutput(0, 1, &out, &status);
-  if (out.pEvents) CoTaskMemFree(out.pEvents);
+  // pEvents is an IMFCollection the transform hands over a reference to, not a
+  // CoTaskMem block: CoTaskMemFree both leaked that reference and freed a
+  // pointer that was never allocated with CoTaskMemAlloc.
+  if (out.pEvents) {
+    out.pEvents->Release();
+    out.pEvents = nullptr;
+  }
 
   if (hr == MF_E_BUFFERTOOSMALL) {
     // MFT_OUTPUT_DATA_BUFFER carries no size field, and the transform does not
@@ -438,7 +467,10 @@ bool MediaFoundationVideoEncoder::DrainOutput(EncodedFrame& out_encoded_frame) {
       retry.pSample = output_sample_.Get();
       status = 0;
       hr = mft_->ProcessOutput(0, 1, &retry, &status);
-      if (retry.pEvents) CoTaskMemFree(retry.pEvents);
+      if (retry.pEvents) {
+        retry.pEvents->Release();
+        retry.pEvents = nullptr;
+      }
       if (hr == MF_E_BUFFERTOOSMALL) continue;
       if (SUCCEEDED(hr) && retry.pSample) produced = retry.pSample;
       break;
@@ -468,6 +500,11 @@ bool MediaFoundationVideoEncoder::DrainOutput(EncodedFrame& out_encoded_frame) {
     output_sample_.Reset();
     output_buffer_size_ = 0;
     RefreshOutputStreamInfo();
+    // The SPS/PPS live on the output type that just changed, so re-read them:
+    // CopyOutputSample prepends this blob to key frames that carry no SPS of
+    // their own, and the previous type's parameters would make them
+    // undecodable whenever the change altered them.
+    CaptureSequenceHeader();
     return false;
   }
   if (FAILED(hr) || !out.pSample) {
@@ -590,20 +627,34 @@ bool MediaFoundationVideoEncoder::Encode(const CapturedVideoFrame& frame,
     --need_input_;
   }
   HRESULT hr = mft_->ProcessInput(input_stream_id_, input_sample_.Get(), 0);
+  // A finished picture that has to be emitted in place of the input this call
+  // could not hand over; see the MF_E_NOTACCEPTING recovery below.
+  EncodedFrame drained;
+  bool have_drained = false;
+  if (hr == MF_E_NOTACCEPTING) {
+    // The encoder's input queue is full, so this input was rejected. Keep the
+    // picture the transform has finished instead of dropping it: the coded
+    // reference chain runs through it, and referenced_frame_id is derived from
+    // the id counter, so a hole would leave the next dependent frame naming a
+    // picture the receiver never got — it would decode nothing until the next
+    // IDR. Emitting it here costs one capture frame, which the caller already
+    // tolerates for a latency warmup.
+    have_drained = DrainOutput(drained);
+    if (have_drained && async_mft_ && have_output_ > 0) {
+      --have_output_;
+    }
+    hr = mft_->ProcessInput(input_stream_id_, input_sample_.Get(), 0);
+  }
+  // Withdraw the request only after the input has been accepted. Clearing it
+  // before the retry submitted the input without the forced IDR, and
+  // force_keyframe_ had already been consumed above, so a ForceKeyFrame()
+  // (after a reconfigure, or for loss recovery) was silently lost.
   if (want_key && codec_api_) {
     VARIANT v;
     VariantInit(&v);
     v.vt = VT_UI4;
     v.ulVal = 0;
     codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
-  }
-  if (hr == MF_E_NOTACCEPTING) {
-    // Encoder's input queue is full — drain pending output and retry once.
-    EncodedFrame drain_tmp;
-    if (DrainOutput(drain_tmp) && async_mft_ && have_output_ > 0) {
-      --have_output_;
-    }
-    hr = mft_->ProcessInput(input_stream_id_, input_sample_.Get(), 0);
   }
   if (FAILED(hr)) {
     LOG_WARN << "MFT ProcessInput failed: hr=0x" << std::hex << hr << std::dec;
@@ -614,15 +665,25 @@ bool MediaFoundationVideoEncoder::Encode(const CapturedVideoFrame& frame,
   out_encoded_frame.dependency = FrameDependency::kDependent;
   out_encoded_frame.data.clear();
   out_encoded_frame.capture_time = frame.timestamp;  // CopyOutputSample refines it
-  if (async_mft_) {
-    PumpEvents(50);
-    if (have_output_ <= 0) {
-      force_keyframe_ = true;  // input was consumed; make the next frame self-contained
-      return false;
+  bool have_output = false;
+  if (have_drained) {
+    // The drained picture was produced from an earlier input and the transform
+    // still holds the one just accepted, so this keeps output in submission
+    // order and spends the id on the picture that is actually emitted.
+    out_encoded_frame = std::move(drained);
+    have_output = true;
+  } else {
+    if (async_mft_) {
+      PumpEvents(50);
+      if (have_output_ <= 0) {
+        force_keyframe_ = true;  // input was consumed; make the next frame self-contained
+        return false;
+      }
+      --have_output_;
     }
-    --have_output_;
+    have_output = DrainOutput(out_encoded_frame);
   }
-  if (!DrainOutput(out_encoded_frame)) {
+  if (!have_output) {
     // The MFT buffered the input (latency warmup); no packet this call, and no
     // frame id is spent on it.
     return false;
@@ -630,11 +691,12 @@ bool MediaFoundationVideoEncoder::Encode(const CapturedVideoFrame& frame,
   ++next_frame_id_;
 
   bool is_key = out_encoded_frame.dependency == FrameDependency::kKeyFrame;
-  if (want_key && !is_key) {
+  // An MFT with any latency returns an earlier input's picture, so this call's
+  // request only says something about the picture that carries this input's
+  // capture time. Comparing against any other picture warned on every
+  // legitimate forced key frame, and never checked the frame that got the IDR.
+  if (want_key && !is_key && out_encoded_frame.capture_time == frame.timestamp) {
     LOG_WARN << "Forced IDR request did not produce a keyframe (frame " << current_fid << ")";
-  }
-  if (is_key) {
-    last_key_frame_id_ = current_fid;
   }
 
   out_encoded_frame.frame_id = current_fid;

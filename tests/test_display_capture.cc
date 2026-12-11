@@ -24,8 +24,10 @@
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <vector>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -548,3 +550,58 @@ TEST(DisplayCaptureTest, LatencyHudIgnoresDmabufAndUndersizedBuffers) {
   LatencyHud::Render(undersized);
   EXPECT_EQ(undersized.data[0], 0x22);
 }
+
+#if !defined(_WIN32)
+// The X11 loop must deliver at the requested cadence on a real display. The
+// old wait slept for a truncated millisecond slice and then spun on yield()
+// through the remainder; this records what the callback actually sees.
+TEST(DisplayCaptureTest, X11PacesFramesAtTheRequestedRate) {
+  if (!X11Available()) {
+    GTEST_SKIP() << "No X11 display available";
+  }
+  auto capture = DisplayCaptureFactory::Create();
+  ASSERT_NE(capture, nullptr);
+  auto displays = capture->EnumerateDisplays();
+  if (displays.empty()) {
+    GTEST_SKIP() << "No XRandR outputs";
+  }
+
+  std::mutex mutex;
+  std::vector<int64_t> arrival_us;
+  capture->SetFrameCallback([&](const CapturedVideoFrame& frame) {
+    (void)frame;
+    const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    std::lock_guard<std::mutex> lock(mutex);
+    arrival_us.push_back(now_us);
+  });
+  if (!capture->Start(displays.front().id, 60)) {
+    GTEST_SKIP() << "X11 capture could not start";
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+  capture->Stop();
+
+  std::vector<int64_t> samples;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    samples = arrival_us;
+  }
+  ASSERT_GE(samples.size(), 100u) << "2 s at 60 fps must emit about 120 frames";
+  ASSERT_LE(samples.size(), 145u);
+
+  std::vector<int64_t> intervals;
+  intervals.reserve(samples.size());
+  for (size_t i = 1; i < samples.size(); ++i) {
+    intervals.push_back(samples[i] - samples[i - 1]);
+  }
+  std::sort(intervals.begin(), intervals.end());
+  const int64_t p50 = intervals[intervals.size() / 2];
+  const int64_t p90 = intervals[intervals.size() * 9 / 10];
+  const int64_t worst = intervals.back();
+  EXPECT_GE(p50, 15500) << "the cadence ran fast";
+  EXPECT_LE(p50, 17800) << "the cadence ran slow";
+  EXPECT_LE(p90, 22000) << "10% of ticks are more than 5 ms late";
+  EXPECT_LE(worst, 60000) << "a 60 ms gap is a visible stutter";
+}
+#endif

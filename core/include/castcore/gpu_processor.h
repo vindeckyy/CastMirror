@@ -12,8 +12,8 @@ namespace castcore {
 // CPU color conversion (libswscale) from BGRA capture to encoder input.
 // Despite the historical name this stays on libswscale until a real GPU
 // backend exists. Conversion letterboxes the source inside the destination:
-// the source is scaled down to fit, never stretched, never upscaled, and the
-// remainder is padded with YUV black (16/128/128).
+// the source is scaled to fit (up or down, never stretched) and the remainder
+// is padded with YUV black (16/128/128).
 class GpuProcessor {
  public:
   GpuProcessor();

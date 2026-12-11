@@ -50,7 +50,7 @@ Logger& Logger::Instance() {
 Logger::Logger() = default;
 
 Logger::~Logger() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(sink_mutex_);
   if (file_stream_.is_open()) {
     file_stream_.close();
   }
@@ -68,6 +68,17 @@ void Logger::SetMinLevel(LogLevel level) {
 
 LogLevel Logger::GetMinLevel() const {
   return min_level_.load();
+}
+
+bool Logger::ShouldLog(LogLevel level) {
+  const Logger& self = Instance();
+  if (level >= self.min_level_.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  // The per-session log deliberately ignores the level floor (it is open
+  // exactly when debug logging is wanted), so a DEBUG record still has a
+  // destination while it is open.
+  return self.session_logging_.load(std::memory_order_relaxed);
 }
 
 void Logger::RotateMainLogIfNeededLocked() {
@@ -90,6 +101,7 @@ void Logger::RotateMainLogIfNeededLocked() {
   ec.clear();
   std::filesystem::rename(main_log_path_, rotated, ec);
   file_stream_.open(main_log_path_, std::ios::out | std::ios::trunc);
+  file_logging_.store(file_stream_.is_open(), std::memory_order_relaxed);
   log_write_count_ = 0;
 }
 
@@ -207,7 +219,7 @@ std::string Logger::GetDefaultJsonPath() {
 }
 
 void Logger::SetFileLogging(const std::string& file_path) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(sink_mutex_);
   if (file_stream_.is_open()) {
     file_stream_.close();
   }
@@ -227,10 +239,11 @@ void Logger::SetFileLogging(const std::string& file_path) {
     }
   } catch (...) {}
   file_stream_.open(file_path, std::ios::out | std::ios::app);
+  file_logging_.store(file_stream_.is_open(), std::memory_order_relaxed);
 }
 
 void Logger::SetSessionFileLogging(const std::string& file_path) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(sink_mutex_);
   if (session_stream_.is_open()) {
     session_stream_.close();
   }
@@ -241,10 +254,12 @@ void Logger::SetSessionFileLogging(const std::string& file_path) {
     }
   } catch (...) {}
   session_stream_.open(file_path, std::ios::out | std::ios::trunc);
+  session_logging_.store(session_stream_.is_open(), std::memory_order_relaxed);
 }
 
 void Logger::ClearSessionFileLogging() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(sink_mutex_);
+  session_logging_.store(false, std::memory_order_relaxed);
   if (session_stream_.is_open()) {
     session_stream_.close();
   }
@@ -256,7 +271,7 @@ void Logger::SetCallback(LogCallback callback) {
 }
 
 void Logger::SetJsonLogging(const std::string& file_path) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(sink_mutex_);
   if (json_stream_.is_open()) {
     json_stream_.close();
   }
@@ -279,7 +294,7 @@ void Logger::SetJsonLogging(const std::string& file_path) {
 }
 
 void Logger::ClearJsonLogging() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(sink_mutex_);
   if (json_stream_.is_open()) {
     json_stream_.close();
   }
@@ -288,28 +303,31 @@ void Logger::ClearJsonLogging() {
 }
 
 void Logger::SetVerboseJsonEnabled(bool enabled) {
-  std::string path_to_open;
+  verbose_json_enabled_.store(enabled);
+  if (!enabled) {
+    // Close the sidecar on the way out: with the old comment-only block the
+    // NDJSON stream and its path survived every disable, and ClearJsonLogging()
+    // had no caller at all.
+    ClearJsonLogging();
+    LOG_INFO << "Verbose JSON diagnostics disabled";
+    return;
+  }
+  std::string path;
+  bool need_open = false;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    verbose_json_enabled_.store(enabled);
-    if (enabled && !json_stream_.is_open()) {
-      if (json_log_path_.empty()) {
-        json_log_path_ = GetDefaultJsonPath();
-      }
-      path_to_open = json_log_path_;
+    std::lock_guard<std::mutex> lock(sink_mutex_);
+    if (json_log_path_.empty()) {
+      json_log_path_ = GetDefaultJsonPath();
     }
-    if (!enabled) {
-      // Keep stream open but LogJson will gate on ShouldEmitJson; optionally keep file.
-      // Do not close immediately to avoid churn; but if env var not set, writes will be dropped.
-    }
+    // Report the file this call really targets, not the default path: a caller
+    // may have pointed the sidecar elsewhere via SetJsonLogging() first.
+    path = json_log_path_;
+    need_open = !json_stream_.is_open();
   }
-  if (!path_to_open.empty()) {
-    // Open outside lock to avoid nested lock issues, but SetJsonLogging will lock again
-    SetJsonLogging(path_to_open);
+  if (need_open) {
+    SetJsonLogging(path);
   }
-  if (enabled) {
-    LOG_INFO << "Verbose JSON diagnostics enabled -> " << GetDefaultJsonPath();
-  }
+  LOG_INFO << "Verbose JSON diagnostics enabled -> " << path;
 }
 
 bool Logger::IsVerboseJsonEnabled() const {
@@ -320,7 +338,7 @@ void Logger::LogJson(const std::string& json_line) {
   if (!ShouldEmitJson()) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(sink_mutex_);
   if (!json_stream_.is_open()) {
     std::string path = json_log_path_.empty() ? GetDefaultJsonPath() : json_log_path_;
     json_log_path_ = path;
@@ -375,57 +393,61 @@ void Logger::LogBreadcrumbEx(uint32_t frame_id, int64_t encode_ms, uint32_t udp_
 }
 
 void Logger::Log(LogLevel level, const char* file, int line, const std::string& message) {
+  // Decide whether anything wants this line before taking any lock: at the
+  // default level a LOG_DEBUG from a capture/audio thread must not queue behind
+  // the thread that is currently writing to a slow or stalled sink.
+  const bool level_ok = level >= min_level_.load(std::memory_order_relaxed);
+  if (!level_ok && !session_logging_.load(std::memory_order_relaxed)) {
+    return;
+  }
+
   LogCallback cb_copy;
-  std::string formatted;
-  {
+  if (level_ok) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const LogLevel min_lvl = min_level_.load();
-    const bool to_console = level >= min_lvl;
-    const bool to_main = file_stream_.is_open() && level >= LogLevel::kInfo;
-    const bool to_session = session_stream_.is_open();
-    const bool to_cb = static_cast<bool>(callback_) && level >= min_lvl;
-    if (!to_console && !to_main && !to_session && !to_cb) {
-      return;
-    }
+    cb_copy = callback_;
+  }
+  const bool to_main = level_ok && file_logging_.load(std::memory_order_relaxed);
 
-    auto now = std::chrono::system_clock::now();
-    auto in_time_t = std::chrono::system_clock::to_time_t(now);
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+  auto now = std::chrono::system_clock::now();
+  auto in_time_t = std::chrono::system_clock::to_time_t(now);
+  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
 
-    std::tm tm_buf{};
+  std::tm tm_buf{};
 #if defined(_WIN32)
-    localtime_s(&tm_buf, &in_time_t);
+  localtime_s(&tm_buf, &in_time_t);
 #else
-    localtime_r(&in_time_t, &tm_buf);
+  localtime_r(&in_time_t, &tm_buf);
 #endif
 
-    std::ostringstream ss;
-    ss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S.") << std::setfill('0') << std::setw(3)
-       << ms.count() << " "
-       << "[" << LevelToString(level) << "] "
-       << "[" << BaseName(file) << ":" << line << "] " << message;
+  std::ostringstream ss;
+  ss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S.") << std::setfill('0') << std::setw(3)
+     << ms.count() << " "
+     << "[" << LevelToString(level) << "] "
+     << "[" << BaseName(file) << ":" << line << "] " << message;
 
-    formatted = ss.str();
+  const std::string formatted = ss.str();
+  // Redaction only feeds castmirror.log; do the per-character scan before the
+  // lock instead of inside it.
+  const std::string redacted = to_main ? RedactIpAddresses(formatted) : std::string();
 
-    if (to_console) {
+  {
+    // sink_mutex_ covers the insertions only: formatting and redaction above are
+    // outside every lock, and a callback is never invoked from inside it.
+    std::lock_guard<std::mutex> lock(sink_mutex_);
+    if (level_ok) {
       std::cout << LevelColor(level) << formatted << "\033[0m" << std::endl;
     }
-
-    if (to_main) {
-      file_stream_ << RedactIpAddresses(formatted) << std::endl;
+    if (to_main && file_stream_.is_open()) {
+      file_stream_ << redacted << std::endl;
       RotateMainLogIfNeededLocked();
     }
-
-    if (to_session) {
+    // Deliberately not gated on the level: this is the per-session debug log.
+    if (session_stream_.is_open()) {
       session_stream_ << formatted << std::endl;
-    }
-
-    if (to_cb) {
-      cb_copy = callback_;
     }
   }
 
-  // Invoke outside mutex_ so callbacks can safely log or update logger state
+  // Invoke outside the locks so callbacks can safely log or update logger state
   // without self-deadlocking.
   if (cb_copy) {
     cb_copy(level, formatted);

@@ -13,6 +13,10 @@ namespace castcore {
 
 class IDisplayCapture {
  public:
+  // Invoked on the capture thread for every delivered frame. A callback must
+  // not call Stop() on this object: the re-entrant call can only clear the run
+  // flag and returns without tearing down, leaving the join to the outer
+  // Stop() (or the destructor).
   using FrameCallback = std::function<void(const CapturedVideoFrame& frame)>;
 
   virtual ~IDisplayCapture() = default;

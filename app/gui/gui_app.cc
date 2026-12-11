@@ -184,10 +184,20 @@ void GuiApp::BuildUi() {
   gtk_box_append(GTK_BOX(brand), logo);
   adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), brand);
 
+  // libadwaita 1.4 deprecated AdwViewSwitcherTitle in favour of an
+  // AdwViewSwitcher in the header plus an AdwWindowTitle. That swap also drops
+  // the widget's own responsive behaviour - title and subtitle while wide, the
+  // bottom AdwViewSwitcherBar while narrow - which this window reproduces by
+  // binding title-visible to the bar's reveal below and setting it from a
+  // breakpoint. Doing the migration is a layout change that has to be checked
+  // on a real desktop, so the widget stays for now and the deprecation is
+  // silenced at its call sites rather than left to warn on every build.
+  G_GNUC_BEGIN_IGNORE_DEPRECATIONS
   header_title_ = adw_view_switcher_title_new();
   adw_view_switcher_title_set_title(ADW_VIEW_SWITCHER_TITLE(header_title_), copy::kAppTitle);
   adw_view_switcher_title_set_subtitle(ADW_VIEW_SWITCHER_TITLE(header_title_),
                                        copy::kAppSubtitleDefault);
+  G_GNUC_END_IGNORE_DEPRECATIONS
   adw_header_bar_set_title_widget(ADW_HEADER_BAR(header_bar), header_title_);
 
   GtkWidget* menu_btn = gtk_menu_button_new();
@@ -223,8 +233,10 @@ void GuiApp::BuildUi() {
   adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header_bar);
 
   view_stack_ = adw_view_stack_new();
+  G_GNUC_BEGIN_IGNORE_DEPRECATIONS
   adw_view_switcher_title_set_stack(ADW_VIEW_SWITCHER_TITLE(header_title_),
                                     ADW_VIEW_STACK(view_stack_));
+  G_GNUC_END_IGNORE_DEPRECATIONS
 
   view_switcher_bar_ = adw_view_switcher_bar_new();
   adw_view_switcher_bar_set_stack(ADW_VIEW_SWITCHER_BAR(view_switcher_bar_),
@@ -815,7 +827,9 @@ void GuiApp::UpdateStateUi(SessionState new_state, const std::string& message) {
   } else if (!display_msg.empty()) {
     subtitle = display_msg.c_str();
   }
+  G_GNUC_BEGIN_IGNORE_DEPRECATIONS
   adw_view_switcher_title_set_subtitle(ADW_VIEW_SWITCHER_TITLE(header_title_), subtitle);
+  G_GNUC_END_IGNORE_DEPRECATIONS
 
   switch (new_state) {
     case SessionState::kStreaming:

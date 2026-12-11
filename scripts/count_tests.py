@@ -54,10 +54,10 @@ COVERAGE = {
     "test_cast_e2e.cc": "Full TLS + OFFER/ANSWER + media streaming + Stop against the simulated receiver",
     "test_device_selection.cc": "Last-device resolution by id then IP, display index",
     "test_logger.cc": "Severity filter, callback delivery",
-    "test_display_capture.cc": "Synthetic/X11 enumerate and start, DMA-BUF metadata, WGC pacing (`_WIN32` only)",
+    "test_display_capture.cc": "Synthetic/X11 enumerate, start and 60 fps cadence, DMA-BUF metadata, WGC pacing (`_WIN32` only)",
     "test_frame_pacer.cc": "Frame pacing cadence",
-    "test_media_timeline.cc": "MediaTimeline tick stepping, due-frame math, reset handling, 48 kHz audio RTP ticks",
-    "test_av_clock_drift.cc": "Long-run A/V clock drift bound under jitter and suspend",
+    "test_media_timeline.cc": "MediaTimeline tick stepping, due-frame math, reset handling, 48 kHz audio RTP ticks, runtime rate retuning",
+    "test_av_clock_drift.cc": "Long-run A/V clock drift bound under jitter and suspend, two-hour sound-card rate servo",
     "test_session_recovery.cc": "Recovery state and the 30 s timeout ceiling",
     "test_cast_transport.cc": "RTCP source filter, rolling FPS, duplicate-NACK suppression, pacing",
     "test_capture_source.cc": "CaptureSource kind round-trip, config v2 to v3 migration, legacy Start forwarding",
@@ -72,7 +72,8 @@ COVERAGE = {
     "test_parser_robustness.cc": "Fuzz-corpus and mutation robustness for RTCP and mDNS TXT parsers",
     "test_audio_sessions.cc": "Per-process audio session enumeration and WASAPI loopback isolation",
     "test_window_capture.cc": "Window capture isolation, occlusion rejection, desktop-crop fallback, close handling",
-    "test_audio_capture.cc": "10 ms cadence, monotonic timestamps, join-or-detach worker cleanup",
+    "test_audio_capture.cc": "10 ms cadence, monotonic timestamps, join-or-detach worker cleanup, live PulseAudio backend",
+    "test_audio_rate_tracker.cc": "Sound-card rate fit: fast/slow clocks, stale and stall-contaminated windows",
     "test_wgc_window_source.cc": "WGC content-instant tracking, missing/negative instant fallback, drift prevention (_WIN32 only)",
 }
 

@@ -9,6 +9,20 @@
 
 using namespace castcore;
 
+// 0 is not a usable control port, and an out-of-range value must not wrap into
+// an unrelated port through uint16_t.
+static bool ParsePort(const std::string& text, uint16_t* out) {
+  try {
+    size_t used = 0;
+    const int value = std::stoi(text, &used);
+    if (used != text.size() || value <= 0 || value > 65535) return false;
+    *out = static_cast<uint16_t>(value);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 static void PrintHelp(const char* prog) {
   std::cout << "Usage: " << prog << " [options] [ip] [port] [duration]\n"
             << "PoC 0D - End-to-End Join (Cast to fake-receiver or real device)\n"
@@ -60,10 +74,11 @@ int main(int argc, char** argv) {
       target_device_ip = argv[++i];
       ip_set = true;
     } else if (arg == "--port" && i + 1 < argc) {
-      try {
-        target_device_port = static_cast<uint16_t>(std::stoi(argv[++i]));
+      if (ParsePort(argv[++i], &target_device_port)) {
         port_set = true;
-      } catch (...) {}
+      } else {
+        LOG_WARN << "Invalid port: " << argv[i] << ", using default 8009";
+      }
     } else if ((arg == "--duration" || arg == "-d") && i + 1 < argc) {
       try {
         duration_sec = std::stoi(argv[++i]);
@@ -85,10 +100,8 @@ int main(int argc, char** argv) {
     target_device_ip = positionals[0];
     ip_set = true;
   }
-  if (!port_set && positionals.size() >= 2) {
-    try {
-      target_device_port = static_cast<uint16_t>(std::stoi(positionals[1]));
-    } catch (...) {}
+  if (!port_set && positionals.size() >= 2 && !ParsePort(positionals[1], &target_device_port)) {
+    LOG_WARN << "Invalid port: " << positionals[1] << ", using default 8009";
   }
   if (!duration_set && positionals.size() >= 3) {
     try {

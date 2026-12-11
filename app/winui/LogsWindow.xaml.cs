@@ -33,13 +33,11 @@ namespace CastMirror
 
         private void OnLevelChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (ViewModel == null) return;
             ViewModel.MinLevel = Math.Max(0, LevelCombo.SelectedIndex);
         }
 
         private void OnFilterChanged(object sender, TextChangedEventArgs e)
         {
-            if (ViewModel == null) return;
             ViewModel.Filter = FilterBox.Text;
         }
 
