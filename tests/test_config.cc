@@ -255,8 +255,11 @@ TEST(ConfigTest, SaveRefreshesBackupWithoutLeavingPartialFiles) {
   const std::string temp_path = "/tmp/castmirror_test_config_backup.json";
   const std::string bak_path = temp_path + ".bak";
   const std::string bak_tmp_path = bak_path + ".tmp";
+  // error_code on every cleanup: a Windows handle left behind by an earlier
+  // run must not turn into an exception from the test's own housekeeping.
+  std::error_code ec;
   for (const auto& p : {temp_path, bak_path, bak_tmp_path, temp_path + ".tmp"}) {
-    std::filesystem::remove(p);
+    std::filesystem::remove(p, ec);
   }
 
   auto& store = ConfigStore::Instance();
@@ -269,21 +272,32 @@ TEST(ConfigTest, SaveRefreshesBackupWithoutLeavingPartialFiles) {
   EXPECT_FALSE(std::filesystem::exists(bak_tmp_path));
   EXPECT_FALSE(std::filesystem::exists(temp_path + ".tmp"));
 
+  // Each file is read in its own scope: the handle must be closed before the
+  // cleanup below, because Windows refuses to delete a file that is still open
+  // and the test then fails on a sharing violation instead of on Save().
+  std::string bak_contents;
+  {
+    std::ifstream bak(bak_path);
+    ASSERT_TRUE(bak.is_open());
+    std::stringstream bak_text;
+    bak_text << bak.rdbuf();
+    bak_contents = bak_text.str();
+  }
   // The backup holds the previous save, complete enough to parse again.
-  std::ifstream bak(bak_path);
-  ASSERT_TRUE(bak.is_open());
-  std::stringstream bak_text;
-  bak_text << bak.rdbuf();
-  EXPECT_NE(bak_text.str().find("\"First\""), std::string::npos);
+  EXPECT_NE(bak_contents.find("\"First\""), std::string::npos);
 
-  std::ifstream main_file(temp_path);
-  ASSERT_TRUE(main_file.is_open());
-  std::stringstream main_text;
-  main_text << main_file.rdbuf();
-  EXPECT_NE(main_text.str().find("\"Second\""), std::string::npos);
+  std::string main_contents;
+  {
+    std::ifstream main_file(temp_path);
+    ASSERT_TRUE(main_file.is_open());
+    std::stringstream main_text;
+    main_text << main_file.rdbuf();
+    main_contents = main_text.str();
+  }
+  EXPECT_NE(main_contents.find("\"Second\""), std::string::npos);
 
   for (const auto& p : {temp_path, bak_path, bak_tmp_path}) {
-    std::filesystem::remove(p);
+    std::filesystem::remove(p, ec);
   }
 }
 

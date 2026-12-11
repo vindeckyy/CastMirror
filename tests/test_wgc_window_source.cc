@@ -10,10 +10,12 @@ using Clock = std::chrono::steady_clock::time_point;
 
 namespace {
 
-// Ticks on the QPC timeline, so the expectation is stated in source time rather
-// than as a wall-clock read.
-Clock FromQpc(int64_t ticks) {
-  return QpcTicksToSteadyClock(static_cast<uint64_t>(ticks));
+// Ticks on the content-instant timeline. A WGC frame's SystemRelativeTime is a
+// Windows::Foundation::TimeSpan - 100-ns ticks since boot - not a raw QPC
+// count, so the expectation is stated in that unit rather than as a wall-clock
+// read.
+Clock FromContentInstant(int64_t ticks_100ns) {
+  return SystemRelativeTimeToSteadyClock(ticks_100ns);
 }
 
 }  // namespace
@@ -29,8 +31,8 @@ TEST(WgcContentInstantTest, AFrameWithAnInstantUpdatesTheCarriedValue) {
   const Clock stamped = ResolveContentInstant(1000, &prev, &have_prev);
 
   EXPECT_TRUE(have_prev);
-  EXPECT_EQ(stamped, FromQpc(1000));
-  EXPECT_EQ(prev, FromQpc(1000));
+  EXPECT_EQ(stamped, FromContentInstant(1000));
+  EXPECT_EQ(prev, FromContentInstant(1000));
 }
 
 TEST(WgcContentInstantTest, AFrameWithoutAnInstantReusesThePreviousOne) {
@@ -41,8 +43,9 @@ TEST(WgcContentInstantTest, AFrameWithoutAnInstantReusesThePreviousOne) {
   // 0 is what the frame reports when it has no content instant.
   const Clock stamped = ResolveContentInstant(0, &prev, &have_prev);
 
-  EXPECT_EQ(stamped, FromQpc(1000)) << "a frame with no instant repeats the previous content";
-  EXPECT_EQ(prev, FromQpc(1000)) << "the carried instant must not move";
+  EXPECT_EQ(stamped, FromContentInstant(1000))
+      << "a frame with no instant repeats the previous content";
+  EXPECT_EQ(prev, FromContentInstant(1000)) << "the carried instant must not move";
 }
 
 TEST(WgcContentInstantTest, TheFirstFrameWithNoInstantFallsBackToNow) {
@@ -65,7 +68,7 @@ TEST(WgcContentInstantTest, ANegativeInstantIsTreatedAsAbsent) {
 
   const Clock stamped = ResolveContentInstant(-1, &prev, &have_prev);
 
-  EXPECT_EQ(stamped, FromQpc(1000));
+  EXPECT_EQ(stamped, FromContentInstant(1000));
 }
 
 // A run of frames that report no instant must not drift: the timeline holds the
@@ -76,6 +79,7 @@ TEST(WgcContentInstantTest, RepeatedFramesWithNoInstantDoNotDrift) {
   ResolveContentInstant(1000, &prev, &have_prev);
 
   for (int i = 0; i < 500; ++i) {
-    EXPECT_EQ(ResolveContentInstant(0, &prev, &have_prev), FromQpc(1000)) << "frame " << i;
+    EXPECT_EQ(ResolveContentInstant(0, &prev, &have_prev), FromContentInstant(1000))
+        << "frame " << i;
   }
 }
