@@ -3,11 +3,16 @@
 
 extern "C" {
 #include <libswscale/swscale.h>
+#include <libavutil/buffer.h>
+#include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
 }
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <thread>
 
 namespace castcore {
 
@@ -61,6 +66,116 @@ void UseBt709Limited(::SwsContext* ctx) {
                            saturation);
 }
 
+// Returns true when compiled with ThreadSanitizer (GCC or Clang).
+constexpr bool IsTsanBuild() {
+#if defined(__SANITIZE_THREAD__)
+  return true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+int DesiredSwsThreads(int src_h, int dst_h) {
+  // libswscale's sws_scale_frame() dispatches slices onto uninstrumented
+  // avpriv_slicethread workers, causing false-positive TSan races when the
+  // caller frees frame buffers immediately after scaling.
+  if (IsTsanBuild() || src_h < 256 || dst_h < 256) return 1;
+  const int hw = static_cast<int>(std::thread::hardware_concurrency());
+  return std::clamp(hw > 0 ? hw : 4, 1, 4);
+}
+
+::SwsContext* CreateSwsContext(int src_w, int src_h, AVPixelFormat src_fmt, int dst_w, int dst_h,
+                               AVPixelFormat dst_fmt, bool bt709_limited) {
+  const int threads = DesiredSwsThreads(src_h, dst_h);
+  if (threads > 1) {
+    ::SwsContext* ctx = sws_alloc_context();
+    if (ctx) {
+      const bool configured = av_opt_set_int(ctx, "srcw", src_w, 0) >= 0 &&
+                              av_opt_set_int(ctx, "srch", src_h, 0) >= 0 &&
+                              av_opt_set_int(ctx, "src_format", src_fmt, 0) >= 0 &&
+                              av_opt_set_int(ctx, "dstw", dst_w, 0) >= 0 &&
+                              av_opt_set_int(ctx, "dsth", dst_h, 0) >= 0 &&
+                              av_opt_set_int(ctx, "dst_format", dst_fmt, 0) >= 0 &&
+                              av_opt_set_int(ctx, "sws_flags", SWS_FAST_BILINEAR, 0) >= 0 &&
+                              av_opt_set_int(ctx, "threads", threads, 0) >= 0;
+      if (configured && sws_init_context(ctx, nullptr, nullptr) >= 0) {
+        if (bt709_limited) UseBt709Limited(ctx);
+        return ctx;
+      }
+      sws_freeContext(ctx);
+    }
+  }
+  ::SwsContext* ctx = sws_getContext(
+      src_w, src_h, src_fmt, dst_w, dst_h, dst_fmt, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+  if (ctx && bt709_limited) {
+    UseBt709Limited(ctx);
+  }
+  return ctx;
+}
+
+void NoopBufferFree(void* /*opaque*/, uint8_t* /*data*/) {}
+
+struct AvFrameDeleter {
+  void operator()(AVFrame* f) const {
+    if (f) av_frame_free(&f);
+  }
+};
+
+// Uses sws_scale_frame() when multi-threaded slice scaling is active (sws_scale()
+// only runs single-threaded on slice_ctx[0]), falling back cleanly to sws_scale().
+void ScalePlanes(::SwsContext* ctx, int src_w, int src_h, AVPixelFormat src_fmt,
+                 const uint8_t* const src_slice[4], const int src_stride[4],
+                 uint8_t* const src_buf_bases[4], const size_t src_buf_sizes[4], int dst_w,
+                 int dst_h, AVPixelFormat dst_fmt, uint8_t* const dst_slice[4],
+                 const int dst_stride[4], uint8_t* const dst_buf_bases[4],
+                 const size_t dst_buf_sizes[4]) {
+  if (DesiredSwsThreads(src_h, dst_h) > 1) {
+    std::unique_ptr<AVFrame, AvFrameDeleter> src_frame(av_frame_alloc());
+    std::unique_ptr<AVFrame, AvFrameDeleter> dst_frame(av_frame_alloc());
+    if (src_frame && dst_frame) {
+      src_frame->width = src_w;
+      src_frame->height = src_h;
+      src_frame->format = src_fmt;
+      src_frame->colorspace = (src_fmt == AV_PIX_FMT_BGRA) ? AVCOL_SPC_RGB : AVCOL_SPC_BT709;
+      src_frame->color_range = (src_fmt == AV_PIX_FMT_BGRA) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+
+      dst_frame->width = dst_w;
+      dst_frame->height = dst_h;
+      dst_frame->format = dst_fmt;
+      dst_frame->colorspace = AVCOL_SPC_BT709;
+      dst_frame->color_range = AVCOL_RANGE_MPEG;
+
+      bool bufs_ok = true;
+      for (int i = 0; i < 4; ++i) {
+        if (src_slice[i]) {
+          src_frame->data[i] = const_cast<uint8_t*>(src_slice[i]);
+          src_frame->linesize[i] = src_stride[i];
+          src_frame->buf[i] = av_buffer_create(
+              src_buf_bases[i], src_buf_sizes[i], NoopBufferFree, nullptr, AV_BUFFER_FLAG_READONLY);
+          if (!src_frame->buf[i]) bufs_ok = false;
+        }
+        if (dst_slice[i]) {
+          dst_frame->data[i] = dst_slice[i];
+          dst_frame->linesize[i] = dst_stride[i];
+          dst_frame->buf[i] =
+              av_buffer_create(dst_buf_bases[i], dst_buf_sizes[i], NoopBufferFree, nullptr, 0);
+          if (!dst_frame->buf[i]) bufs_ok = false;
+        }
+      }
+      if (bufs_ok && sws_scale_frame(ctx, dst_frame.get(), src_frame.get()) >= 0) {
+        return;
+      }
+    }
+  }
+  sws_scale(ctx, src_slice, src_stride, 0, src_h, dst_slice, dst_stride);
+}
+
 }  // namespace
 
 GpuProcessor::GpuProcessor() = default;
@@ -102,50 +217,24 @@ bool GpuProcessor::Initialize(int src_width, int src_height, int dst_width, int 
   int fit_x = ((dst_width - fit_w) / 2) & ~1;
   int fit_y = ((dst_height - fit_h) / 2) & ~1;
 
-  ::SwsContext* ctx = sws_getContext(src_width,
-                                     src_height,
-                                     AV_PIX_FMT_BGRA,
-                                     fit_w,
-                                     fit_h,
-                                     AV_PIX_FMT_YUV420P,
-                                     SWS_FAST_BILINEAR,
-                                     nullptr,
-                                     nullptr,
-                                     nullptr);
+  ::SwsContext* ctx = CreateSwsContext(
+      src_width, src_height, AV_PIX_FMT_BGRA, fit_w, fit_h, AV_PIX_FMT_YUV420P, true);
   if (!ctx) {
     LOG_ERROR << "Failed to allocate SwsContext (YUV420P)";
     return false;
   }
-  UseBt709Limited(ctx);
-  ::SwsContext* ctx_nv12 = sws_getContext(src_width,
-                                          src_height,
-                                          AV_PIX_FMT_BGRA,
-                                          fit_w,
-                                          fit_h,
-                                          AV_PIX_FMT_NV12,
-                                          SWS_FAST_BILINEAR,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr);
+  ::SwsContext* ctx_nv12 =
+      CreateSwsContext(src_width, src_height, AV_PIX_FMT_BGRA, fit_w, fit_h, AV_PIX_FMT_NV12, true);
   if (!ctx_nv12) {
     sws_freeContext(ctx);
     LOG_ERROR << "Failed to allocate SwsContext (NV12)";
     return false;
   }
-  UseBt709Limited(ctx_nv12);
   // Phase 1.2: NV12 DIRECT (DMA-BUF zero-copy) – when source is already NV12
   // from PipeWire DMA-BUF we avoid the BGRA shadow copy and scale NV12->NV12
   // with 0 extra GPU copies, letterboxing directly into the encoder's NV12 planes.
-  ::SwsContext* ctx_direct = sws_getContext(src_width,
-                                            src_height,
-                                            AV_PIX_FMT_NV12,
-                                            fit_w,
-                                            fit_h,
-                                            AV_PIX_FMT_NV12,
-                                            SWS_FAST_BILINEAR,
-                                            nullptr,
-                                            nullptr,
-                                            nullptr);
+  ::SwsContext* ctx_direct = CreateSwsContext(
+      src_width, src_height, AV_PIX_FMT_NV12, fit_w, fit_h, AV_PIX_FMT_NV12, false);
   if (!ctx_direct) {
     sws_freeContext(ctx);
     sws_freeContext(ctx_nv12);
@@ -224,7 +313,30 @@ bool GpuProcessor::ConvertBgraToYuv420p(const CapturedVideoFrame& src, uint8_t* 
   };
   int dst_strides[4] = {y_stride, u_stride, v_stride, 0};
 
-  sws_scale(sws_ctx_, src_slice, src_stride, 0, src_height_, dst_slice, dst_strides);
+  uint8_t* src_buf_bases[4] = {const_cast<uint8_t*>(src.data.data()), nullptr, nullptr, nullptr};
+  const size_t src_buf_sizes[4] = {src.data.size(), 0, 0, 0};
+  uint8_t* dst_buf_bases[4] = {dst_y, dst_u, dst_v, nullptr};
+  const size_t dst_buf_sizes[4] = {
+      static_cast<size_t>(y_stride) * dst_height_,
+      static_cast<size_t>(u_stride) * (dst_height_ / 2),
+      static_cast<size_t>(v_stride) * (dst_height_ / 2),
+      0,
+  };
+  ScalePlanes(sws_ctx_,
+              src_width_,
+              src_height_,
+              AV_PIX_FMT_BGRA,
+              src_slice,
+              src_stride,
+              src_buf_bases,
+              src_buf_sizes,
+              fit_w_,
+              fit_h_,
+              AV_PIX_FMT_YUV420P,
+              dst_slice,
+              dst_strides,
+              dst_buf_bases,
+              dst_buf_sizes);
   const int bar_x = fit_x_ + fit_w_;
   const int chroma_w = (dst_width_ + 1) / 2;
   const int chroma_h = (dst_height_ + 1) / 2;
@@ -300,13 +412,36 @@ bool GpuProcessor::ConvertBgraToNv12(const CapturedVideoFrame& src, uint8_t* dst
             nullptr,
         };
         int dst_strides[4] = {y_stride, uv_stride, 0, 0};
-        sws_scale(sws_nv12_direct_,
-                  src_slice_nv12,
-                  src_stride_nv12,
-                  0,
-                  src_height_,
-                  dst_slice,
-                  dst_strides);
+        uint8_t* src_buf_bases[4] = {
+            const_cast<uint8_t*>(src_y), const_cast<uint8_t*>(src_uv), nullptr, nullptr};
+        const size_t src_buf_sizes[4] = {
+            src.data.size() - static_cast<size_t>(src.dmabuf_offset_y),
+            src.data.size() - static_cast<size_t>(src.dmabuf_offset_uv),
+            0,
+            0,
+        };
+        uint8_t* dst_buf_bases[4] = {dst_y, dst_uv, nullptr, nullptr};
+        const size_t dst_buf_sizes[4] = {
+            static_cast<size_t>(y_stride) * dst_height_,
+            static_cast<size_t>(uv_stride) * (dst_height_ / 2),
+            0,
+            0,
+        };
+        ScalePlanes(sws_nv12_direct_,
+                    src_width_,
+                    src_height_,
+                    AV_PIX_FMT_NV12,
+                    src_slice_nv12,
+                    src_stride_nv12,
+                    src_buf_bases,
+                    src_buf_sizes,
+                    fit_w_,
+                    fit_h_,
+                    AV_PIX_FMT_NV12,
+                    dst_slice,
+                    dst_strides,
+                    dst_buf_bases,
+                    dst_buf_sizes);
         RepaintNv12RightBar(dst_y, y_stride, dst_uv, uv_stride);
         return true;
       }
@@ -346,7 +481,30 @@ bool GpuProcessor::ConvertBgraToNv12(const CapturedVideoFrame& src, uint8_t* dst
   };
   int dst_strides[4] = {y_stride, uv_stride, 0, 0};
 
-  sws_scale(sws_ctx_nv12_, src_slice, src_stride, 0, src_height_, dst_slice, dst_strides);
+  uint8_t* src_buf_bases[4] = {const_cast<uint8_t*>(src.data.data()), nullptr, nullptr, nullptr};
+  const size_t src_buf_sizes[4] = {src.data.size(), 0, 0, 0};
+  uint8_t* dst_buf_bases[4] = {dst_y, dst_uv, nullptr, nullptr};
+  const size_t dst_buf_sizes[4] = {
+      static_cast<size_t>(y_stride) * dst_height_,
+      static_cast<size_t>(uv_stride) * (dst_height_ / 2),
+      0,
+      0,
+  };
+  ScalePlanes(sws_ctx_nv12_,
+              src_width_,
+              src_height_,
+              AV_PIX_FMT_BGRA,
+              src_slice,
+              src_stride,
+              src_buf_bases,
+              src_buf_sizes,
+              fit_w_,
+              fit_h_,
+              AV_PIX_FMT_NV12,
+              dst_slice,
+              dst_strides,
+              dst_buf_bases,
+              dst_buf_sizes);
   RepaintNv12RightBar(dst_y, y_stride, dst_uv, uv_stride);
   return true;
 }

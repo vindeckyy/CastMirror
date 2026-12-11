@@ -40,8 +40,17 @@ uint32_t ReferenceFrameId(uint32_t media_ssrc, uint32_t fallback,
   return fallback;
 }
 
+uint32_t ComputeSystemNtpMid32() {
+  const auto now_epoch = std::chrono::system_clock::now().time_since_epoch();
+  const uint64_t now_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(now_epoch).count());
+  const uint32_t unix_seconds = static_cast<uint32_t>(now_us / 1000000ULL);
+  const uint32_t fraction = static_cast<uint32_t>(((now_us % 1000000ULL) * 65536ULL) / 1000000ULL);
+  return ((unix_seconds + 2208988800u) << 16) | (fraction & 0xFFFFu);
+}
+
 bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_frame_id,
-                   const std::map<uint32_t, uint32_t>* last_frame_by_ssrc,
+                   const std::map<uint32_t, uint32_t>* last_frame_by_ssrc, uint32_t ntp_mid32_now,
                    RtcpFeedback& out_feedback) {
   out_feedback = RtcpFeedback{};
   // Phase 2 fuzz hardening: empty/truncated/SDES/unknown PT must not crash
@@ -106,13 +115,8 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
           const uint32_t lsr = ReadUint32BE(&rb[16]);
           const uint32_t dlsr = ReadUint32BE(&rb[20]);
           if (lsr != 0) {  // 0 => receiver has not seen a Sender Report from us yet
-            const auto now_epoch = std::chrono::system_clock::now().time_since_epoch();
-            const uint64_t now_us = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(now_epoch).count());
-            const uint32_t unix_seconds = static_cast<uint32_t>(now_us / 1000000ULL);
-            const uint32_t fraction =
-                static_cast<uint32_t>(((now_us % 1000000ULL) * 65536ULL) / 1000000ULL);
-            const uint32_t now_mid32 = ((unix_seconds + 2208988800u) << 16) | (fraction & 0xFFFFu);
+            const uint32_t now_mid32 =
+                (ntp_mid32_now != 0) ? ntp_mid32_now : ComputeSystemNtpMid32();
             // Signed modular difference: a negative result is a wrapped or bogus
             // DLSR and is ignored rather than reported as a huge RTT.
             const int32_t delta = static_cast<int32_t>(now_mid32 - lsr - dlsr);
@@ -170,12 +174,21 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
             // block_len (itself bounded by the datagram length), so all 255 can
             // be consumed without reading past the message.
             const uint8_t loss_fields_count = block[17];
-            out_feedback.current_playout_delay_ms = ReadUint16BE(&block[18]);
+            const int playout_delay_ms = ReadUint16BE(&block[18]);
+            const uint32_t checkpoint_fid = ExpandFrameId(ckpt_id_8, ref_fid);
+            out_feedback.current_playout_delay_ms = playout_delay_ms;
             out_feedback.has_playout_delay = true;
-            out_feedback.checkpoint_frame_id = ExpandFrameId(ckpt_id_8, ref_fid);
+            out_feedback.checkpoint_frame_id = checkpoint_fid;
+
+            CastStreamFeedback cast_block;
+            cast_block.sender_ssrc = media_ssrc;
+            cast_block.checkpoint_frame_id = checkpoint_fid;
+            cast_block.current_playout_delay_ms = playout_delay_ms;
+            cast_block.has_playout_delay = true;
 
             size_t loss_offset = 20;
-            for (int i = 0; i < loss_fields_count && loss_offset + 4 <= block_len; ++i) {
+            int loss_parsed = 0;
+            for (; loss_parsed < loss_fields_count && loss_offset + 4 <= block_len; ++loss_parsed) {
               uint8_t fid_8 = block[loss_offset];
               uint16_t pid = ReadUint16BE(&block[loss_offset + 1]);
               uint8_t bit_vector = block[loss_offset + 3];
@@ -193,6 +206,30 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
               loss_offset += 4;
             }
 
+            // Optional 'CST2' selective ACK bitvector immediately follows loss_fields.
+            if (loss_parsed == loss_fields_count && loss_offset + 8 <= block_len &&
+                ReadUint32BE(&block[loss_offset]) == 0x43535432u) {
+              // block[loss_offset + 4] is feedback_count.
+              const uint8_t ack_bitvector_octets = block[loss_offset + 5];
+              if (ack_bitvector_octets >= 2 && ack_bitvector_octets <= 254 &&
+                  loss_offset + 6 + static_cast<size_t>(ack_bitvector_octets) <= block_len) {
+                const uint8_t* bitvector = &block[loss_offset + 6];
+                for (uint8_t oct = 0; oct < ack_bitvector_octets; ++oct) {
+                  const uint8_t bits = bitvector[oct];
+                  if (bits == 0) continue;
+                  for (uint8_t bit = 0; bit < 8; ++bit) {
+                    if ((bits >> bit) & 1u) {
+                      const uint32_t acked_fid = checkpoint_fid + 2u +
+                                                 static_cast<uint32_t>(oct) * 8u +
+                                                 static_cast<uint32_t>(bit);
+                      cast_block.acked_frame_ids.push_back(acked_fid);
+                    }
+                  }
+                }
+              }
+            }
+
+            out_feedback.cast_blocks.push_back(std::move(cast_block));
             parsed_any = true;
           }
         }
@@ -220,13 +257,25 @@ bool ParseInternal(const uint8_t* data, size_t length, uint32_t fallback_last_fr
 
 bool RtcpParser::ParseCompoundPacket(const uint8_t* data, size_t length,
                                      uint32_t last_sent_frame_id, RtcpFeedback& out_feedback) {
-  return ParseInternal(data, length, last_sent_frame_id, nullptr, out_feedback);
+  return ParseInternal(data, length, last_sent_frame_id, nullptr, 0, out_feedback);
 }
 
 bool RtcpParser::ParseCompoundPacket(const uint8_t* data, size_t length,
                                      const std::map<uint32_t, uint32_t>& last_frame_by_ssrc,
                                      RtcpFeedback& out_feedback) {
-  return ParseInternal(data, length, 0, &last_frame_by_ssrc, out_feedback);
+  return ParseInternal(data, length, 0, &last_frame_by_ssrc, 0, out_feedback);
+}
+
+bool RtcpParser::ParseCompoundPacket(const uint8_t* data, size_t length,
+                                     uint32_t last_sent_frame_id, uint32_t ntp_mid32_now,
+                                     RtcpFeedback& out_feedback) {
+  return ParseInternal(data, length, last_sent_frame_id, nullptr, ntp_mid32_now, out_feedback);
+}
+
+bool RtcpParser::ParseCompoundPacket(const uint8_t* data, size_t length,
+                                     const std::map<uint32_t, uint32_t>& last_frame_by_ssrc,
+                                     uint32_t ntp_mid32_now, RtcpFeedback& out_feedback) {
+  return ParseInternal(data, length, 0, &last_frame_by_ssrc, ntp_mid32_now, out_feedback);
 }
 
 }  // namespace castcore

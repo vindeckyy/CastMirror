@@ -2,9 +2,11 @@
 #include <iostream>
 #include <chrono>
 #include <iomanip>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <atomic>
 
@@ -40,6 +42,32 @@ const char* BaseName(const char* path) {
   return p ? p + 1 : path;
 }
 
+std::string EscapeJsonString(const std::string& input) {
+  std::string out;
+  out.reserve(input.size());
+  for (unsigned char c : input) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[7];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 Logger& Logger::Instance() {
@@ -50,15 +78,20 @@ Logger& Logger::Instance() {
 Logger::Logger() = default;
 
 Logger::~Logger() {
-  std::lock_guard<std::mutex> lock(sink_mutex_);
-  if (file_stream_.is_open()) {
-    file_stream_.close();
+  {
+    std::lock_guard<std::mutex> lock(sink_mutex_);
+    if (file_stream_.is_open()) {
+      file_stream_.close();
+    }
+    if (session_stream_.is_open()) {
+      session_stream_.close();
+    }
   }
-  if (session_stream_.is_open()) {
-    session_stream_.close();
-  }
-  if (json_stream_.is_open()) {
-    json_stream_.close();
+  {
+    std::lock_guard<std::mutex> lock(json_mutex_);
+    if (json_stream_.is_open()) {
+      json_stream_.close();
+    }
   }
 }
 
@@ -270,8 +303,7 @@ void Logger::SetCallback(LogCallback callback) {
   callback_ = std::move(callback);
 }
 
-void Logger::SetJsonLogging(const std::string& file_path) {
-  std::lock_guard<std::mutex> lock(sink_mutex_);
+void Logger::OpenJsonStreamLocked(const std::string& file_path) {
   if (json_stream_.is_open()) {
     json_stream_.close();
   }
@@ -293,8 +325,13 @@ void Logger::SetJsonLogging(const std::string& file_path) {
   json_stream_.open(file_path, std::ios::out | std::ios::app);
 }
 
+void Logger::SetJsonLogging(const std::string& file_path) {
+  std::lock_guard<std::mutex> lock(json_mutex_);
+  OpenJsonStreamLocked(file_path);
+}
+
 void Logger::ClearJsonLogging() {
-  std::lock_guard<std::mutex> lock(sink_mutex_);
+  std::lock_guard<std::mutex> lock(json_mutex_);
   if (json_stream_.is_open()) {
     json_stream_.close();
   }
@@ -313,19 +350,17 @@ void Logger::SetVerboseJsonEnabled(bool enabled) {
     return;
   }
   std::string path;
-  bool need_open = false;
   {
-    std::lock_guard<std::mutex> lock(sink_mutex_);
+    std::lock_guard<std::mutex> lock(json_mutex_);
     if (json_log_path_.empty()) {
       json_log_path_ = GetDefaultJsonPath();
     }
     // Report the file this call really targets, not the default path: a caller
     // may have pointed the sidecar elsewhere via SetJsonLogging() first.
     path = json_log_path_;
-    need_open = !json_stream_.is_open();
-  }
-  if (need_open) {
-    SetJsonLogging(path);
+    if (!json_stream_.is_open()) {
+      OpenJsonStreamLocked(path);
+    }
   }
   LOG_INFO << "Verbose JSON diagnostics enabled -> " << path;
 }
@@ -338,24 +373,13 @@ void Logger::LogJson(const std::string& json_line) {
   if (!ShouldEmitJson()) {
     return;
   }
-  std::lock_guard<std::mutex> lock(sink_mutex_);
+  std::lock_guard<std::mutex> lock(json_mutex_);
+  if (!ShouldEmitJson()) {
+    return;
+  }
   if (!json_stream_.is_open()) {
     std::string path = json_log_path_.empty() ? GetDefaultJsonPath() : json_log_path_;
-    json_log_path_ = path;
-    try {
-      const auto parent = std::filesystem::path(path).parent_path();
-      if (!parent.empty()) {
-        std::filesystem::create_directories(parent);
-      }
-      if (std::filesystem::exists(path) && std::filesystem::file_size(path) >= kMaxJsonLogBytes) {
-        std::string rotated = path + ".old";
-        std::error_code ec;
-        std::filesystem::remove(rotated, ec);
-        std::filesystem::rename(path, rotated, ec);
-      }
-    } catch (...) {}
-    json_stream_.open(path, std::ios::out | std::ios::app);
-    json_write_count_ = 0;
+    OpenJsonStreamLocked(path);
     if (!json_stream_.is_open()) {
       return;
     }
@@ -379,7 +403,7 @@ void Logger::LogBreadcrumb(uint32_t frame_id, int64_t encode_ms, uint32_t udp_by
 void Logger::LogBreadcrumbEx(uint32_t frame_id, int64_t encode_ms, uint32_t udp_bytes,
                              double rtt_ms, uint32_t nack_count, const std::string& pipeline,
                              const std::string& stage) {
-  if (!ShouldEmitJson()) return;
+  if (!IsVerboseJsonEnabled()) return;
   auto now = std::chrono::system_clock::now();
   int64_t ts_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
@@ -389,6 +413,40 @@ void Logger::LogBreadcrumbEx(uint32_t frame_id, int64_t encode_ms, uint32_t udp_
      << ",\"stage\":\"" << stage << "\""
      << ",\"encode_ms\":" << encode_ms << ",\"udp_bytes\":" << udp_bytes << ",\"rtt_ms\":" << rtt_ms
      << ",\"nack_count\":" << nack_count << "}";
+  LogJson(ss.str());
+}
+
+void Logger::LogAvSyncTrace(const AvSyncTrace& trace) {
+  if (!IsVerboseJsonEnabled()) return;
+  const auto now = std::chrono::system_clock::now();
+  const int64_t ts_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+  std::ostringstream ss;
+  ss << "{\"type\":\"av_sync_trace\",\"ts_ms\":" << ts_ms << ",\"stream\":\""
+     << EscapeJsonString(trace.stream) << "\""
+     << ",\"frame_id\":" << trace.frame_id << ",\"capture_steady_us\":" << trace.capture_steady_us
+     << ",\"raw_source_ts_us\":" << trace.raw_source_ts_us << ",\"enc_in_us\":" << trace.enc_in_us
+     << ",\"enc_out_capture_us\":" << trace.enc_out_capture_us << ",\"rtp_ts\":" << trace.rtp_ts
+     << ",\"send_steady_us\":" << trace.send_steady_us
+     << ",\"sr_ntp_unix_us\":" << trace.sr_ntp_unix_us << ",\"sr_rtp\":" << trace.sr_rtp
+     << ",\"implied_origin_ntp_us\":" << trace.implied_origin_ntp_us << "}";
+  LogJson(ss.str());
+}
+
+void Logger::LogAvSyncWindow(const AvSyncWindow& window) {
+  if (!IsVerboseJsonEnabled()) return;
+  const auto now = std::chrono::system_clock::now();
+  const int64_t ts_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+  const double safe_rate_ppm = std::isfinite(window.rate_ppm) ? window.rate_ppm : 0.0;
+  std::ostringstream ss;
+  ss << "{\"type\":\"av_sync_window\",\"ts_ms\":" << ts_ms
+     << ",\"av_capture_offset_us\":" << window.av_capture_offset_us
+     << ",\"av_sr_origin_skew_us\":" << window.av_sr_origin_skew_us
+     << ",\"audio_rtp_step_error_ticks\":" << window.audio_rtp_step_error_ticks
+     << ",\"wasapi_qpc_mismatch_us\":" << window.wasapi_qpc_mismatch_us
+     << ",\"pa_signed_latency_us\":" << window.pa_signed_latency_us
+     << ",\"rate_ppm\":" << safe_rate_ppm << "}";
   LogJson(ss.str());
 }
 

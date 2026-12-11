@@ -79,6 +79,9 @@ struct AppConfig {
   // system". Only the Windows (WinUI) front-end reads it today; persisted here
   // so settings stay in a single config file.
   std::string ui_theme;
+  int audio_sync_offset_ms = 0;  // manual A/V sync offset in ms (clamped [-500, +500])
+  bool compensate_host_sink_latency =
+      false;  // query host sink output buffer latency for synced media playback
 
   // Per-device profile persistence
   std::map<std::string, DeviceProfile> device_profiles;

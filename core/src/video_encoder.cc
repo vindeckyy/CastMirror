@@ -11,6 +11,7 @@
 #include <cstring>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -117,6 +118,7 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     Cleanup();
     // Fresh session: restart the Cast frame id space and RTP clock.
     next_frame_id_ = 0;
+    rtp_clock_origin_ = {};
     rtp_clock_origin_set_ = false;
     return InitEncoder(config, /*allow_vaapi=*/!SoftwareEncodeForced());
   }
@@ -140,13 +142,15 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     next_frame_id_ = saved_frame_id;
     rtp_clock_origin_ = saved_origin;
     rtp_clock_origin_set_ = saved_origin_set;
+    if (saved_frame_id > 0) {
+      force_keyframe_ = true;
+    }
     return true;
   }
 
   bool Encode(const CapturedVideoFrame& frame, EncodedFrame& out_encoded_frame) override {
     if (!codec_ctx_) return false;
 
-    uint32_t current_fid = next_frame_id_;
     // RTP timestamps must follow capture time, not assumed fps. Encoding
     // 1080p60 can take longer than 16ms; fake 60fps stamps make the TV
     // drain its 200ms buffer and freeze on a still frame.
@@ -154,20 +158,22 @@ class FFmpegVideoEncoder : public IVideoEncoder {
       rtp_clock_origin_ = frame.timestamp;
       rtp_clock_origin_set_ = true;
     }
-    int64_t capture_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(frame.timestamp - rtp_clock_origin_)
+    const auto effective_ts = std::max(frame.timestamp, rtp_clock_origin_);
+    const int64_t elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(effective_ts - rtp_clock_origin_)
             .count();
-    if (capture_us < 0) {
-      capture_us = 0;
-    }
-    uint32_t rtp_ts = static_cast<uint32_t>((capture_us * 90) / 1000);
+    const int64_t raw_90k = (elapsed_us * 90) / 1000;
+    const uint32_t rtp_ts = static_cast<uint32_t>(raw_90k);
+    // Strictly monotonic in 90 kHz VBV/RC units so encoder rate control stays accurate:
+    const int64_t pts_key = std::max<int64_t>({int64_t{1}, raw_90k, last_submitted_pts_ + 1});
 
-    const bool want_key = force_keyframe_.exchange(false) || current_fid == 0;
+    const bool want_key = force_keyframe_.exchange(false) || next_frame_id_ == 0;
 
 #if !defined(_WIN32)
     if (use_vaapi_) {
       if (!sw_frame_ || !hw_frame_) {
         LOG_ERROR << "VAAPI Encode missing frames";
+        if (want_key) force_keyframe_ = true;
         return false;
       }
       // Phase 1.2: DMA-BUF zero-copy path – when PipeWire negotiated DMA-BUF+NV12
@@ -266,226 +272,87 @@ class FFmpegVideoEncoder : public IVideoEncoder {
           // handling in the PipeWire capturer (it composites on CPU fallback or
           // leaves cursor as separate plane – the VAAPI frame's cursor is handled
           // by the compositor's separate cursor plane, not burnt in).
-          hw_frame_->pts = static_cast<int64_t>(rtp_ts);
-          hw_frame_->pict_type = want_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-#if defined(AV_FRAME_FLAG_KEY)
-          if (want_key) {
-            hw_frame_->flags |= AV_FRAME_FLAG_KEY;
-          } else {
-            hw_frame_->flags &= ~AV_FRAME_FLAG_KEY;
-          }
-#endif
-          int send_ret = avcodec_send_frame(codec_ctx_, hw_frame_);
-          av_frame_unref(hw_frame_);
-          if (send_ret < 0) {
-            char err_buf[256];
-            av_strerror(send_ret, err_buf, sizeof(err_buf));
-            LOG_ERROR << "avcodec_send_frame error (VAAPI DMA-BUF): " << err_buf;
-            force_keyframe_ = true;
-            return false;
-          }
         } while (false);
         if (dmabuf_mapped) {
-          // Successfully sent via zero-copy, proceed to receive packet (below)
-          // Skip the BGRA->NV12 + transfer path
-        } else {
-          // The import is not going to work for this context (driver cannot map
-          // DRM PRIME, or the descriptor was rejected). Say so once and stop
-          // retrying: a per-frame retry used to turn this into a silent 100%
-          // frame drop for the whole session.
-          if (!dmabuf_import_failed_) {
-            dmabuf_import_failed_ = true;
-            char err_buf[256];
-            av_strerror(dmabuf_map_err, err_buf, sizeof(err_buf));
-            if (frame.data.empty()) {
-              LOG_ERROR << "VAAPI cannot import the captured DMA-BUF (" << err_buf
-                        << ") and the frame carries no CPU copy, so nothing can be encoded "
-                           "on this path; disabling the zero-copy import for this session";
-            } else {
-              LOG_WARN << "VAAPI cannot import the captured DMA-BUF (" << err_buf
-                       << "); using the capturer's CPU copy for the rest of the session";
-            }
-          }
-          // SW fallback: dmabuf import failed, try to use BGRA path if data available
-          // If frame.data is empty we cannot encode – treat as dropped frame but
-          // keep capture pipeline alive (return false to let caller increment frame id).
-          if (frame.data.empty()) {
-            // Nothing to encode, and no log line per frame: the import failure
-            // was already reported above. Keep the keyframe request so the first
-            // frame that does arrive starts a fresh dependency chain.
-            force_keyframe_ = true;
-            return false;
-          }
-          // Fall through to regular BGRA->NV12 path below
-          if (av_frame_make_writable(sw_frame_) < 0) {
-            LOG_ERROR << "VAAPI sw_frame_ not writable (fallback)";
-            return false;
-          }
-          if (!gpu_processor_.ConvertBgraToNv12(frame,
-                                                sw_frame_->data[0],
-                                                sw_frame_->linesize[0],
-                                                sw_frame_->data[1],
-                                                sw_frame_->linesize[1])) {
-            LOG_ERROR << "ConvertBgraToNv12 failed (fallback)";
-            return false;
-          }
-          av_frame_unref(hw_frame_);
-          if (av_hwframe_get_buffer(hw_frames_ctx_, hw_frame_, 0) < 0) {
-            LOG_ERROR << "av_hwframe_get_buffer error (fallback)";
-            force_keyframe_ = true;
-            return false;
-          }
-          if (av_hwframe_transfer_data(hw_frame_, sw_frame_, 0) < 0) {
-            LOG_ERROR << "av_hwframe_transfer_data error (fallback)";
-            force_keyframe_ = true;
-            return false;
-          }
-          hw_frame_->pts = static_cast<int64_t>(rtp_ts);
-          hw_frame_->pict_type = want_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-#if defined(AV_FRAME_FLAG_KEY)
-          if (want_key) {
-            hw_frame_->flags |= AV_FRAME_FLAG_KEY;
-          } else {
-            hw_frame_->flags &= ~AV_FRAME_FLAG_KEY;
-          }
-#endif
-          int send_ret = avcodec_send_frame(codec_ctx_, hw_frame_);
-          av_frame_unref(hw_frame_);
-          if (send_ret < 0) {
-            char err_buf[256];
-            av_strerror(send_ret, err_buf, sizeof(err_buf));
-            LOG_ERROR << "avcodec_send_frame error (VAAPI fallback): " << err_buf;
-            force_keyframe_ = true;
-            return false;
-          }
+          return SubmitAndDrain(hw_frame_,
+                                /*unref_frame_after=*/true,
+                                pts_key,
+                                effective_ts,
+                                rtp_ts,
+                                want_key,
+                                "VAAPI DMA-BUF",
+                                out_encoded_frame);
         }
-      } else {
-        if (av_frame_make_writable(sw_frame_) < 0) {
-          LOG_ERROR << "VAAPI sw_frame_ not writable";
-          return false;
-        }
-        if (!gpu_processor_.ConvertBgraToNv12(frame,
-                                              sw_frame_->data[0],
-                                              sw_frame_->linesize[0],
-                                              sw_frame_->data[1],
-                                              sw_frame_->linesize[1])) {
-          LOG_ERROR << "ConvertBgraToNv12 failed";
-          return false;
-        }
-        av_frame_unref(hw_frame_);
-        if (av_hwframe_get_buffer(hw_frames_ctx_, hw_frame_, 0) < 0) {
-          LOG_ERROR << "av_hwframe_get_buffer error";
-          force_keyframe_ = true;
-          return false;
-        }
-        if (av_hwframe_transfer_data(hw_frame_, sw_frame_, 0) < 0) {
-          LOG_ERROR << "av_hwframe_transfer_data error";
-          force_keyframe_ = true;
-          return false;
-        }
-        hw_frame_->pts = static_cast<int64_t>(rtp_ts);
-        hw_frame_->pict_type = want_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-#if defined(AV_FRAME_FLAG_KEY)
-        if (want_key) {
-          hw_frame_->flags |= AV_FRAME_FLAG_KEY;
-        } else {
-          hw_frame_->flags &= ~AV_FRAME_FLAG_KEY;
-        }
-#endif
-        int send_ret = avcodec_send_frame(codec_ctx_, hw_frame_);
-        av_frame_unref(hw_frame_);
-        if (send_ret < 0) {
+        // The import is not going to work for this context (driver cannot map
+        // DRM PRIME, or the descriptor was rejected). Say so once and stop
+        // retrying: a per-frame retry used to turn this into a silent 100%
+        // frame drop for the whole session.
+        if (!dmabuf_import_failed_) {
+          dmabuf_import_failed_ = true;
           char err_buf[256];
-          av_strerror(send_ret, err_buf, sizeof(err_buf));
-          LOG_ERROR << "avcodec_send_frame error (VAAPI): " << err_buf;
+          av_strerror(dmabuf_map_err, err_buf, sizeof(err_buf));
+          if (frame.data.empty()) {
+            LOG_ERROR << "VAAPI cannot import the captured DMA-BUF (" << err_buf
+                      << ") and the frame carries no CPU copy, so nothing can be encoded "
+                         "on this path; disabling the zero-copy import for this session";
+          } else {
+            LOG_WARN << "VAAPI cannot import the captured DMA-BUF (" << err_buf
+                     << "); using the capturer's CPU copy for the rest of the session";
+          }
+        }
+        // SW fallback: dmabuf import failed, try to use BGRA path if data available
+        // If frame.data is empty we cannot encode – treat as dropped frame but
+        // keep capture pipeline alive.
+        if (frame.data.empty()) {
+          // Nothing to encode, and no log line per frame: the import failure
+          // was already reported above. Keep the keyframe request so the first
+          // frame that does arrive starts a fresh dependency chain.
           force_keyframe_ = true;
           return false;
         }
+        return EncodeVaapiCpuFrame(
+            frame, pts_key, effective_ts, rtp_ts, want_key, "VAAPI fallback", out_encoded_frame);
       }
-    } else
-#endif
-    {
-      if (!av_frame_ || av_frame_make_writable(av_frame_) < 0) return false;
-      if (!gpu_processor_.ConvertBgraToYuv420p(frame,
-                                               av_frame_->data[0],
-                                               av_frame_->linesize[0],
-                                               av_frame_->data[1],
-                                               av_frame_->linesize[1],
-                                               av_frame_->data[2],
-                                               av_frame_->linesize[2])) {
-        return false;
-      }
-      av_frame_->pts = static_cast<int64_t>(rtp_ts);
-      if (want_key) {
-        av_frame_->pict_type = AV_PICTURE_TYPE_I;
-#if defined(AV_FRAME_FLAG_KEY)
-        av_frame_->flags |= AV_FRAME_FLAG_KEY;
-#endif
-      } else {
-        av_frame_->pict_type = AV_PICTURE_TYPE_NONE;
-#if defined(AV_FRAME_FLAG_KEY)
-        av_frame_->flags &= ~AV_FRAME_FLAG_KEY;
-#endif
-      }
-      if (avcodec_send_frame(codec_ctx_, av_frame_) < 0) {
-        LOG_ERROR << "avcodec_send_frame error";
-        force_keyframe_ = true;
-        return false;
-      }
+      return EncodeVaapiCpuFrame(
+          frame, pts_key, effective_ts, rtp_ts, want_key, "VAAPI", out_encoded_frame);
     }
+#endif
 
-    // Exactly one packet is expected per submitted frame. Every backend here is
-    // configured zero-delay (max_b_frames=0, bf=0/delay=0, async_depth=1,
-    // lag-in-frames=0) and the frame id/RTP timestamp stamped below come from
-    // this call, so a backend that buffered a frame would emit it under the
-    // following frame's identity. A delayed backend needs a real drain
-    // (IVideoEncoder::Flush()) before that contract can be relaxed.
-    int ret = avcodec_receive_packet(codec_ctx_, av_packet_);
-    if (ret < 0) {
-      char err_buf[256];
-      av_strerror(ret, err_buf, sizeof(err_buf));
-      LOG_WARN << "avcodec_receive_packet returned " << ret << " (" << err_buf << ")";
-      // Do not advance next_frame_id_ when no packet was emitted: leaving a gap
-      // makes the next dependent frame reference a non-existent frame_id.
-      force_keyframe_ = true;
+    if (!av_frame_ || av_frame_make_writable(av_frame_) < 0) {
+      if (want_key) force_keyframe_ = true;
       return false;
     }
-    ++next_frame_id_;
-
-    bool is_key = (av_packet_->flags & AV_PKT_FLAG_KEY) != 0;
-    if (want_key && !is_key) {
-      LOG_WARN << "Forced IDR/PLI did not produce a keyframe (frame " << current_fid << ")";
+    if (!gpu_processor_.ConvertBgraToYuv420p(frame,
+                                             av_frame_->data[0],
+                                             av_frame_->linesize[0],
+                                             av_frame_->data[1],
+                                             av_frame_->linesize[1],
+                                             av_frame_->data[2],
+                                             av_frame_->linesize[2])) {
+      if (want_key) force_keyframe_ = true;
+      return false;
     }
-
-    out_encoded_frame.dependency =
-        is_key ? FrameDependency::kKeyFrame : FrameDependency::kDependent;
-    out_encoded_frame.frame_id = current_fid;
-    out_encoded_frame.referenced_frame_id =
-        (is_key || current_fid == 0) ? current_fid : (current_fid - 1);
-    out_encoded_frame.rtp_timestamp = rtp_ts;
-    out_encoded_frame.capture_time = frame.timestamp;
-    int delay_ms = config_.playout_delay_ms > 0 ? config_.playout_delay_ms : 200;
-    out_encoded_frame.playout_delay = std::chrono::milliseconds(delay_ms);
-
-    out_encoded_frame.data.assign(av_packet_->data, av_packet_->data + av_packet_->size);
-
-    av_packet_unref(av_packet_);
-    return true;
+    return SubmitAndDrain(av_frame_,
+                          /*unref_frame_after=*/false,
+                          pts_key,
+                          effective_ts,
+                          rtp_ts,
+                          want_key,
+                          "FFmpeg",
+                          out_encoded_frame);
   }
 
   void ForceKeyFrame() override { force_keyframe_ = true; }
 
   void SetBitrate(uint32_t bitrate_kbps) override {
-    if (use_vaapi_ || use_nvenc_) {
-      // vaapi_encode and nvenc build their rate control inside avcodec_open2()
-      // and never re-read avctx->bit_rate afterwards, and no private option on
-      // either encoder changes it live ("b" is an AVCodecContext option, not
-      // reachable through priv_data). Writing the fields alone would leave the
-      // stream at its startup rate while config_, GetConfig() and the
-      // "Adaptive encode" log all reported the new one -- the exact silent
-      // no-op that stalls the adaptive ladder. Reopening is the only honest
-      // retarget; Reconfigure() keeps the frame id space and the RTP clock
-      // origin and falls back to software if the reopen fails.
+    if (use_vaapi_) {
+      // vaapi_encode configures VAEncMiscParameterRateControl in
+      // ff_vaapi_encode_init() and does not dynamically re-read avctx->bit_rate
+      // per frame. Reopening is required; Reconfigure() preserves frame ids,
+      // clock origin, and cached_vaapi_device_.
+      if (codec_ctx_ && config_.bitrate_kbps == bitrate_kbps) {
+        return;
+      }
       VideoEncoderConfig cfg = config_;
       cfg.bitrate_kbps = bitrate_kbps;
       if (!Reconfigure(cfg)) {
@@ -496,18 +363,20 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     }
     config_.bitrate_kbps = bitrate_kbps;
     if (codec_ctx_) {
-      // libx264/libvpx re-read the rate-control fields per frame, so a live
-      // session can be retargeted without a reopen.
-      int fps = std::max(config_.framerate, 1);
-      int64_t bps = static_cast<int64_t>(bitrate_kbps) * 1000;
+      // libx264, libvpx, and h264_nvenc (nvenc_send_frame() calls
+      // reconfig_encoder() -> nvEncReconfigureEncoder()) re-read rate-control
+      // fields per frame, so a live session retargets in place with 0 ms stall.
+      const int fps = std::max(config_.framerate, 1);
+      const int64_t bps = static_cast<int64_t>(bitrate_kbps) * 1000;
       codec_ctx_->bit_rate = bps;
       codec_ctx_->rc_max_rate = bps;
       codec_ctx_->rc_buffer_size = static_cast<int>(std::min<int64_t>(bps * 8 / fps, INT_MAX));
+      bitrate_retargeted_ = true;
     }
   }
 
   void SetFramerate(int fps) override {
-    if (fps <= 0) return;
+    if (fps <= 0 || fps == config_.framerate) return;
     config_.framerate = fps;
     if (codec_ctx_) {
       // Same problem as the bitrate: no backend re-reads avctx->framerate per
@@ -595,7 +464,8 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     codec_ctx_->bit_rate = static_cast<int64_t>(config_.bitrate_kbps) * 1000;
     codec_ctx_->rc_max_rate = codec_ctx_->bit_rate;
     const int fps = std::max(config_.framerate, 1);
-    codec_ctx_->rc_buffer_size = static_cast<int>(codec_ctx_->bit_rate * 8 / fps);
+    codec_ctx_->rc_buffer_size =
+        static_cast<int>(std::min<int64_t>(codec_ctx_->bit_rate * 8 / fps, INT_MAX));
     const int recovery_fps = std::max(config_.framerate, 1);
     codec_ctx_->gop_size = config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
     codec_ctx_->max_b_frames = 0;
@@ -678,12 +548,37 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     return false;
 #else
     // A device can open successfully yet still have no H.264 encoder (the
-    // NVIDIA VAAPI driver is decode-only). Try every candidate through a full
-    // encoder open, and only then fall back to software.
+    // NVIDIA VAAPI driver is decode-only). Reuse the cached working device
+    // across reopens so we don't re-probe decode-only nodes every time; only
+    // re-scan all candidates if the cached device fails to open.
+    const char* forced = std::getenv("CASTMIRROR_VAAPI_DEVICE");
+    const bool has_forced = forced != nullptr && forced[0] != '\0';
     int attempted = 0;
+    bool tried_cached = false;
+    std::string failed_cached;
+    if (!has_forced && have_cached_vaapi_device_) {
+      tried_cached = true;
+      ++attempted;
+      const char* dev = cached_vaapi_device_.empty() ? nullptr : cached_vaapi_device_.c_str();
+      if (TryInitVaapiDevice(dev)) {
+        if (!cached_vaapi_device_.empty()) {
+          LOG_INFO << "VAAPI using render node " << cached_vaapi_device_;
+        }
+        return true;
+      }
+      failed_cached = cached_vaapi_device_;
+      cached_vaapi_device_.clear();
+      have_cached_vaapi_device_ = false;
+      Cleanup();
+    }
     for (const std::string& device : VaapiDeviceCandidates()) {
+      if (tried_cached && device == failed_cached) continue;
       ++attempted;
       if (TryInitVaapiDevice(device.empty() ? nullptr : device.c_str())) {
+        if (!has_forced) {
+          cached_vaapi_device_ = device;
+          have_cached_vaapi_device_ = true;
+        }
         if (!device.empty()) {
           LOG_INFO << "VAAPI using render node " << device;
         }
@@ -766,7 +661,8 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     codec_ctx_->bit_rate = static_cast<int64_t>(config_.bitrate_kbps) * 1000;
     codec_ctx_->rc_max_rate = codec_ctx_->bit_rate;
     int fps = std::max(config_.framerate, 1);
-    codec_ctx_->rc_buffer_size = config_.bitrate_kbps * 1000 * 8 / fps;
+    codec_ctx_->rc_buffer_size =
+        static_cast<int>(std::min<int64_t>(codec_ctx_->bit_rate * 8 / fps, INT_MAX));
     // Cap every GOP at two seconds. h264_vaapi has no intra-refresh switch, so
     // on this backend the cap is a real IDR cadence (libx264 and h264_nvenc use
     // it as the rolling-refresh cycle instead). The previous 10000 frame keyint
@@ -895,30 +791,68 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     codec_ctx_->gop_size = config_.gop_size > 0 ? config_.gop_size : recovery_fps * 2;
     codec_ctx_->max_b_frames = 0;  // 0 B-frames required for Cast display mirroring
     codec_ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    // Never allow FF_THREAD_FRAME (1 frame of latency per thread) on any
+    // software or fallback encoder; restrict to slice-level threading (1..4).
+    codec_ctx_->thread_type = FF_THREAD_SLICE;
+    codec_ctx_->thread_count =
+        std::min(4, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
     codec_ctx_->slices = config_.slices > 0 ? config_.slices : 4;
     // ~8 frame VBV (~130ms at 60fps): enough for a real I-frame, still low-latency.
     int fps = std::max(config_.framerate, 1);
-    codec_ctx_->rc_buffer_size = config_.bitrate_kbps * 1000 * 8 / fps;
+    codec_ctx_->rc_buffer_size =
+        static_cast<int>(std::min<int64_t>(codec_ctx_->bit_rate * 8 / fps, INT_MAX));
 
+    const std::string cname = codec->name ? codec->name : "";
     if (config_.codec == VideoCodec::kH264) {
-      // ultrafast forces Constrained Baseline (no CABAC / 8x8), which looks
-      // like a bitrate starvation problem at 1080p60. superfast keeps High.
-      av_opt_set(codec_ctx_->priv_data, "preset", "superfast", 0);
-      if (config_.low_latency_tune) {
+      if (cname.rfind("libx264", 0) == 0) {
+        // ultrafast forces Constrained Baseline (no CABAC / 8x8), which looks
+        // like a bitrate starvation problem at 1080p60. superfast keeps High.
+        av_opt_set(codec_ctx_->priv_data, "preset", "superfast", 0);
+        if (config_.low_latency_tune) {
+          av_opt_set(codec_ctx_->priv_data, "tune", "zerolatency", 0);
+        }
+        av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+        av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
+        av_opt_set(codec_ctx_->priv_data, "repeat-headers", "1", 0);
+        av_opt_set(codec_ctx_->priv_data, "intra-refresh", config_.intra_refresh ? "1" : "0", 0);
+        av_opt_set(codec_ctx_->priv_data, "forced-idr", "1", 0);
+        std::ostringstream x264p;
+        x264p << "keyint=" << codec_ctx_->gop_size << ":min-keyint=" << codec_ctx_->gop_size
+              << ":scenecut=0:intra-refresh=" << (config_.intra_refresh ? 1 : 0)
+              << ":slices=" << codec_ctx_->slices
+              << ":bframes=0:rc-lookahead=0:"
+                 "sync-lookahead=0:sliced-threads=1:aud=1";
+        av_opt_set(codec_ctx_->priv_data, "x264-params", x264p.str().c_str(), 0);
+      } else if (cname.find("qsv") != std::string::npos) {
+        av_opt_set(codec_ctx_->priv_data, "preset", "veryfast", 0);
+        av_opt_set(codec_ctx_->priv_data, "scenario", "displayremoting", 0);
+        av_opt_set_int(codec_ctx_->priv_data, "async_depth", 1, 0);
+        av_opt_set_int(codec_ctx_->priv_data, "forced_idr", 1, 0);
+        av_opt_set_int(codec_ctx_->priv_data, "low_delay_brc", 1, 0);
+        av_opt_set_int(codec_ctx_->priv_data, "look_ahead", 0, 0);
+        av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+        av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
+      } else if (cname.find("amf") != std::string::npos) {
+        av_opt_set(codec_ctx_->priv_data, "usage", "ultralowlatency", 0);
+        av_opt_set(codec_ctx_->priv_data, "quality", "speed", 0);
+        av_opt_set(codec_ctx_->priv_data, "rc", "cbr", 0);
+        av_opt_set_int(codec_ctx_->priv_data, "async_depth", 1, 0);
+        av_opt_set_int(codec_ctx_->priv_data, "bf", 0, 0);
+        av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+        av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
+      } else if (cname.find("openh264") != std::string::npos) {
+        av_opt_set(codec_ctx_->priv_data, "slice_mode", "fixed", 0);
+        av_opt_set_int(codec_ctx_->priv_data, "allow_skip_frames", 0, 0);
+        av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+      } else {
         av_opt_set(codec_ctx_->priv_data, "tune", "zerolatency", 0);
+        av_opt_set_int(codec_ctx_->priv_data, "async_depth", 1, 0);
+        av_opt_set_int(codec_ctx_->priv_data, "bf", 0, 0);
+        av_opt_set_int(codec_ctx_->priv_data, "delay", 0, 0);
+        av_opt_set_int(codec_ctx_->priv_data, "rc-lookahead", 0, 0);
+        av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
+        av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
       }
-      av_opt_set(codec_ctx_->priv_data, "profile", config_.profile.c_str(), 0);
-      av_opt_set(codec_ctx_->priv_data, "level", config_.level.c_str(), 0);
-      av_opt_set(codec_ctx_->priv_data, "repeat-headers", "1", 0);
-      av_opt_set(codec_ctx_->priv_data, "intra-refresh", config_.intra_refresh ? "1" : "0", 0);
-      av_opt_set(codec_ctx_->priv_data, "forced-idr", "1", 0);
-      std::ostringstream x264p;
-      x264p << "keyint=" << codec_ctx_->gop_size << ":min-keyint=" << codec_ctx_->gop_size
-            << ":scenecut=0:intra-refresh=" << (config_.intra_refresh ? 1 : 0)
-            << ":slices=" << codec_ctx_->slices
-            << ":bframes=0:rc-lookahead=0:"
-               "sync-lookahead=0:sliced-threads=1:aud=1";
-      av_opt_set(codec_ctx_->priv_data, "x264-params", x264p.str().c_str(), 0);
     } else if (config_.codec == VideoCodec::kVP8 || config_.codec == VideoCodec::kVP9) {
       // VP8/VP9 libvpx real-time low-latency tuning:
       // VP8E_SET_CPUUSED=-5, deadline=realtime, 0 lag, error_resilient=1
@@ -975,6 +909,177 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     return true;
   }
 
+  static void PrepareFrameForEncode(AVFrame* f, int64_t pts_key, bool want_key) {
+    f->pts = pts_key;
+    f->pict_type = want_key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+#if defined(AV_FRAME_FLAG_KEY)
+    if (want_key) {
+      f->flags |= AV_FRAME_FLAG_KEY;
+    } else {
+      f->flags &= ~AV_FRAME_FLAG_KEY;
+    }
+#endif
+  }
+
+  bool DrainReceivePacket(EncodedFrame& out_encoded_frame, bool want_key_fallback,
+                          std::chrono::steady_clock::time_point fallback_capture_time,
+                          uint32_t fallback_rtp_ts) {
+    const int ret = avcodec_receive_packet(codec_ctx_, av_packet_);
+    if (ret < 0) {
+      if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
+        char err_buf[256];
+        av_strerror(ret, err_buf, sizeof(err_buf));
+        LOG_WARN << "avcodec_receive_packet returned " << ret << " (" << err_buf << ")";
+      }
+      // Do not advance next_frame_id_ or force keyframes on warmup EAGAIN.
+      return false;
+    }
+
+    const uint32_t current_fid = next_frame_id_++;
+    PendingFrameMeta matched{};
+    bool found = false;
+    if (av_packet_->pts != AV_NOPTS_VALUE) {
+      auto it = std::find_if(
+          pending_meta_.begin(),
+          pending_meta_.end(),
+          [pts = av_packet_->pts](const PendingFrameMeta& m) { return m.pts_key == pts; });
+      if (it != pending_meta_.end()) {
+        matched = *it;
+        pending_meta_.erase(pending_meta_.begin(), std::next(it));
+        found = true;
+      }
+    }
+    if (!found && !pending_meta_.empty()) {
+      // Strictly FIFO fallback when a driver strips or alters packet PTS
+      // (all backends enforce max_b_frames = 0).
+      matched = pending_meta_.front();
+      pending_meta_.pop_front();
+      found = true;
+    }
+
+    const bool requested_key = found ? matched.requested_key : want_key_fallback;
+    const bool is_key = (av_packet_->flags & AV_PKT_FLAG_KEY) != 0;
+    if (requested_key && !is_key) {
+      LOG_WARN << "Forced IDR/PLI did not produce a keyframe (frame " << current_fid << ")";
+    }
+
+    out_encoded_frame.dependency =
+        is_key ? FrameDependency::kKeyFrame : FrameDependency::kDependent;
+    out_encoded_frame.frame_id = current_fid;
+    out_encoded_frame.referenced_frame_id =
+        (is_key || current_fid == 0) ? current_fid : (current_fid - 1);
+    out_encoded_frame.rtp_timestamp = found ? matched.rtp_timestamp : fallback_rtp_ts;
+    out_encoded_frame.capture_time = found ? matched.capture_time : fallback_capture_time;
+    const int delay_ms = config_.playout_delay_ms > 0 ? config_.playout_delay_ms : 200;
+    out_encoded_frame.playout_delay = std::chrono::milliseconds(delay_ms);
+
+    if (av_packet_->data && av_packet_->size > 0) {
+      out_encoded_frame.data.assign(av_packet_->data, av_packet_->data + av_packet_->size);
+    } else {
+      out_encoded_frame.data.clear();
+    }
+
+    av_packet_unref(av_packet_);
+    return true;
+  }
+
+  bool SubmitAndDrain(AVFrame* frame_ptr, bool unref_frame_after, int64_t pts_key,
+                      std::chrono::steady_clock::time_point effective_ts, uint32_t rtp_ts,
+                      bool want_key, const char* path_label, EncodedFrame& out_encoded_frame) {
+    PrepareFrameForEncode(frame_ptr, pts_key, want_key);
+
+    EncodedFrame drained;
+    bool have_drained = false;
+    int send_ret = avcodec_send_frame(codec_ctx_, frame_ptr);
+    if (send_ret == AVERROR(EAGAIN)) {
+      have_drained = DrainReceivePacket(drained, want_key, effective_ts, rtp_ts);
+      if (have_drained) {
+        send_ret = avcodec_send_frame(codec_ctx_, frame_ptr);
+      }
+    }
+    if (unref_frame_after) {
+      av_frame_unref(frame_ptr);
+    }
+
+    if (send_ret < 0) {
+      char err_buf[256];
+      av_strerror(send_ret, err_buf, sizeof(err_buf));
+      LOG_ERROR << "avcodec_send_frame error (" << path_label << "): " << err_buf;
+      if (bitrate_retargeted_) {
+        bitrate_retargeted_ = false;
+        LOG_WARN << "In-place SetBitrate rejected by " << EncoderName()
+                 << "; falling back to Reconfigure()";
+        VideoEncoderConfig cfg = config_;
+        if (!Reconfigure(cfg)) {
+          LOG_ERROR << "Fallback Reconfigure() after SetBitrate failure failed";
+        }
+        force_keyframe_ = true;
+      } else if (want_key) {
+        force_keyframe_ = true;
+      }
+      if (have_drained) {
+        out_encoded_frame = std::move(drained);
+        return true;
+      }
+      return false;
+    }
+
+    bitrate_retargeted_ = false;
+    last_submitted_pts_ = pts_key;
+    if (pending_meta_.size() >= kMaxPendingMeta) {
+      LOG_WARN << "Pending video frame metadata queue exceeded " << kMaxPendingMeta
+               << " entries; dropping oldest metadata";
+      pending_meta_.pop_front();
+    }
+    pending_meta_.push_back({pts_key, effective_ts, rtp_ts, want_key});
+
+    if (have_drained) {
+      out_encoded_frame = std::move(drained);
+      return true;
+    }
+    return DrainReceivePacket(out_encoded_frame, want_key, effective_ts, rtp_ts);
+  }
+
+#if !defined(_WIN32)
+  bool EncodeVaapiCpuFrame(const CapturedVideoFrame& frame, int64_t pts_key,
+                           std::chrono::steady_clock::time_point effective_ts, uint32_t rtp_ts,
+                           bool want_key, const char* path_label, EncodedFrame& out_encoded_frame) {
+    if (av_frame_make_writable(sw_frame_) < 0) {
+      LOG_ERROR << path_label << " sw_frame_ not writable";
+      if (want_key) force_keyframe_ = true;
+      return false;
+    }
+    if (!gpu_processor_.ConvertBgraToNv12(frame,
+                                          sw_frame_->data[0],
+                                          sw_frame_->linesize[0],
+                                          sw_frame_->data[1],
+                                          sw_frame_->linesize[1])) {
+      LOG_ERROR << "ConvertBgraToNv12 failed (" << path_label << ")";
+      if (want_key) force_keyframe_ = true;
+      return false;
+    }
+    av_frame_unref(hw_frame_);
+    if (av_hwframe_get_buffer(hw_frames_ctx_, hw_frame_, 0) < 0) {
+      LOG_ERROR << "av_hwframe_get_buffer error (" << path_label << ")";
+      force_keyframe_ = true;
+      return false;
+    }
+    if (av_hwframe_transfer_data(hw_frame_, sw_frame_, 0) < 0) {
+      LOG_ERROR << "av_hwframe_transfer_data error (" << path_label << ")";
+      force_keyframe_ = true;
+      return false;
+    }
+    return SubmitAndDrain(hw_frame_,
+                          /*unref_frame_after=*/true,
+                          pts_key,
+                          effective_ts,
+                          rtp_ts,
+                          want_key,
+                          path_label,
+                          out_encoded_frame);
+  }
+#endif
+
   void Cleanup() {
     if (codec_ctx_) {
       avcodec_free_context(&codec_ctx_);
@@ -1007,8 +1112,19 @@ class FFmpegVideoEncoder : public IVideoEncoder {
     use_vaapi_ = false;
     use_nvenc_ = false;
     dmabuf_import_failed_ = false;
+    bitrate_retargeted_ = false;
     encoder_name_.clear();
+    pending_meta_.clear();
+    last_submitted_pts_ = 0;
   }
+
+  struct PendingFrameMeta {
+    int64_t pts_key = 0;  // exact monotonic value assigned to AVFrame::pts
+    std::chrono::steady_clock::time_point capture_time{};
+    uint32_t rtp_timestamp = 0;
+    bool requested_key = false;
+  };
+  static constexpr size_t kMaxPendingMeta = 64;
 
   VideoEncoderConfig config_;
   AVCodecContext* codec_ctx_ = nullptr;
@@ -1023,9 +1139,16 @@ class FFmpegVideoEncoder : public IVideoEncoder {
   // Set once the VAAPI DRM PRIME import has failed: retrying it per frame only
   // spams the log, and the capturer's CPU copy path still works.
   bool dmabuf_import_failed_ = false;
+  bool bitrate_retargeted_ = false;
   std::string encoder_name_;
+#if !defined(_WIN32)
+  std::string cached_vaapi_device_;
+  bool have_cached_vaapi_device_ = false;
+#endif
   GpuProcessor gpu_processor_;
 
+  std::deque<PendingFrameMeta> pending_meta_;
+  int64_t last_submitted_pts_ = 0;
   uint32_t next_frame_id_ = 0;
   std::atomic<bool> force_keyframe_{false};
   std::chrono::steady_clock::time_point rtp_clock_origin_{};

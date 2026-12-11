@@ -23,7 +23,7 @@
   - GPU scaling, format conversion (`BGRA → NV12`), and window-capture upscaling run in `gpu_processor.cc`.
 
 ### Audio Capture & Sinks
-- **Linux (`core/src/audio_capture.cc`):** PulseAudio / PipeWire-Pulse loopback (`libpulse`), 48 kHz stereo PCM encoded to Opus (`audio_encoder.cc`, 64–256 kbps, default **192 kbps**). Host sink auto-muting (`mute_host_audio`) is supported on Linux PulseAudio/PipeWire.
+- **Linux (`core/src/audio_capture.cc`):** PulseAudio / PipeWire-Pulse loopback (`libpulse`), 48 kHz stereo PCM encoded to Opus (`audio_encoder.cc`, 64–256 kbps, default **192 kbps**). Host sink auto-muting is **not** possible on Linux: the monitor source is tapped after the sink volume, so muting the sink also silences the captured stream.
 - **Windows (`core/src/audio_capture_wasapi.cc`, `core/src/audio_sessions.cc`):** WASAPI system loopback and Windows 10 2004+ per-process audio loopback (`CastMirror` process-filtered capture). Host speaker auto-muting does not apply on Windows WASAPI and is ignored there.
 
 ---
@@ -112,4 +112,4 @@ The 6 quality presets (`QualityPreset` in `core/include/castcore/types.h` and `C
 - **H.264 / VP8 runtime video codecs only:** VP9, HEVC, and AV1 configurations fall back to H.264.
 - **No DRM-protected content capture:** Protected swapchains/surfaces return black frames or blocked captures per OS compositor/WGC rules.
 - **Single active receiver session at a time:** Multi-room speaker groups (`_googlezone._tcp.local`) can be discovered and cast to as a single Cast endpoint, not concurrent independent video sessions.
-- **No host speaker muting on Windows WASAPI:** Automatic host mute during mirroring works on Linux PulseAudio/PipeWire sinks only.
+- **No host speaker muting:** The host keeps playing during a cast on both platforms. WASAPI loopback cannot mute the endpoint it records, and a PulseAudio/PipeWire monitor is tapped after the sink volume, so muting the sink silences the cast too.

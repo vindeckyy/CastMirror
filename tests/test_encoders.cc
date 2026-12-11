@@ -3,6 +3,8 @@
 #include "castcore/audio_encoder.h"
 #include <chrono>
 #include <cstdlib>
+#include <string>
+#include <vector>
 
 #if defined(_WIN32)
 inline int setenv(const char* name, const char* value, int overwrite) {
@@ -759,4 +761,190 @@ TEST(EncoderTest, OddRequestedWidthStillProducesFrames) {
   }
   EXPECT_TRUE(produced)
       << "odd width must encode at the rounded-down even size, not drop every frame";
+}
+
+namespace {
+
+class ScopedForceSoftwareEncode {
+ public:
+  ScopedForceSoftwareEncode() {
+    const char* prev = std::getenv("CASTMIRROR_FORCE_SOFTWARE_ENCODE");
+    if (prev != nullptr) {
+      had_prev_ = true;
+      prev_value_ = prev;
+    }
+    setenv("CASTMIRROR_FORCE_SOFTWARE_ENCODE", "1", 1);
+  }
+  ~ScopedForceSoftwareEncode() {
+    if (had_prev_) {
+      setenv("CASTMIRROR_FORCE_SOFTWARE_ENCODE", prev_value_.c_str(), 1);
+    } else {
+      unsetenv("CASTMIRROR_FORCE_SOFTWARE_ENCODE");
+    }
+  }
+
+ private:
+  bool had_prev_ = false;
+  std::string prev_value_;
+};
+
+}  // namespace
+
+TEST(EncoderTest, OpusLookaheadSubtractedAndStrict480RtpStep) {
+  AudioEncoderConfig cfg;
+  cfg.sample_rate = 48000;
+  cfg.channels = 2;
+  cfg.bitrate_bps = 128000;
+
+  auto encoder = AudioEncoderFactory::Create(AudioCodec::kOpus);
+  ASSERT_TRUE(encoder->Initialize(cfg));
+  EXPECT_EQ(encoder->GetLookaheadUs(), 2500);
+
+  const auto origin = std::chrono::steady_clock::now();
+  encoder->SetClockOrigin(origin);
+
+  CapturedAudioFrame frame;
+  frame.sample_rate = 48000;
+  frame.channels = 2;
+  frame.samples_per_channel = 480;
+  frame.pcm_data.resize(480 * 2 * sizeof(int16_t), 0);
+
+  auto cur_ts = origin + std::chrono::milliseconds(20);
+  frame.timestamp = cur_ts;
+  EncodedFrame prev;
+  ASSERT_TRUE(encoder->Encode(frame, prev));
+  EXPECT_EQ(prev.capture_time, cur_ts - std::chrono::microseconds(2500));
+  EXPECT_EQ(prev.rtp_timestamp, 840u);
+
+  // Alternating +-2000 ppm intervals (10.020 ms / 9.980 ms) stay under the
+  // 30 ms underrun threshold, so RTP advances strictly by +480 ticks/frame.
+  for (int i = 1; i <= 20; ++i) {
+    const int64_t interval_us = (i % 2 == 1) ? 10020 : 9980;
+    cur_ts += std::chrono::microseconds(interval_us);
+    frame.timestamp = cur_ts;
+    EncodedFrame ef;
+    ASSERT_TRUE(encoder->Encode(frame, ef));
+    EXPECT_EQ(ef.capture_time, cur_ts - std::chrono::microseconds(2500));
+    EXPECT_EQ(ef.rtp_timestamp - prev.rtp_timestamp, 480u) << "frame " << i;
+    EXPECT_EQ(encoder->GetExpectedNextCaptureTime(),
+              ef.capture_time + std::chrono::microseconds(10000));
+    prev = std::move(ef);
+  }
+
+  // Real 50 ms frame spacing (40 ms gap beyond expected_next_capture_time > 30 ms
+  // threshold) advances RTP cleanly by 50 ms = +2400 ticks.
+  cur_ts += std::chrono::milliseconds(50);
+  frame.timestamp = cur_ts;
+  EncodedFrame after_gap;
+  ASSERT_TRUE(encoder->Encode(frame, after_gap));
+  EXPECT_EQ(after_gap.capture_time, cur_ts - std::chrono::microseconds(2500));
+  EXPECT_EQ(after_gap.rtp_timestamp - prev.rtp_timestamp, 2400u);
+
+  cur_ts += std::chrono::milliseconds(10);
+  frame.timestamp = cur_ts;
+  EncodedFrame resumed;
+  ASSERT_TRUE(encoder->Encode(frame, resumed));
+  EXPECT_EQ(resumed.rtp_timestamp - after_gap.rtp_timestamp, 480u);
+}
+
+TEST(EncoderTest, VideoEncoderPreOriginClampAlignsCaptureTimeAndRtp) {
+  ScopedForceSoftwareEncode force_sw;
+
+  for (VideoCodec codec : {VideoCodec::kH264, VideoCodec::kVP8}) {
+    VideoEncoderConfig cfg;
+    cfg.width = 320;
+    cfg.height = 240;
+    cfg.framerate = 30;
+    cfg.bitrate_kbps = 1000;
+    cfg.codec = codec;
+
+    auto encoder = VideoEncoderFactory::Create(codec);
+    ASSERT_TRUE(encoder->Initialize(cfg));
+    const auto origin = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    encoder->SetClockOrigin(origin);
+
+    CapturedVideoFrame frame;
+    frame.width = 320;
+    frame.height = 240;
+    frame.stride = 320 * 4;
+    frame.data.resize(320 * 240 * 4, 0x40);
+    frame.timestamp = origin - std::chrono::milliseconds(50);
+
+    EncodedFrame ef0;
+    ASSERT_TRUE(encoder->Encode(frame, ef0));
+    EXPECT_EQ(ef0.rtp_timestamp, 0u);
+    EXPECT_EQ(ef0.capture_time, origin);
+    EXPECT_EQ(ef0.frame_id, 0u);
+
+    frame.timestamp = origin + std::chrono::milliseconds(100);
+    EncodedFrame ef1;
+    ASSERT_TRUE(encoder->Encode(frame, ef1));
+    EXPECT_EQ(ef1.rtp_timestamp, 9000u);
+    EXPECT_EQ(ef1.capture_time, origin + std::chrono::milliseconds(100));
+    EXPECT_EQ(ef1.frame_id, 1u);
+  }
+}
+
+TEST(EncoderTest, VideoEncoderSoftwareSliceThreadAndDelayedPtsPreserved) {
+  ScopedForceSoftwareEncode force_sw;
+
+  for (VideoCodec codec : {VideoCodec::kH264, VideoCodec::kVP8}) {
+    VideoEncoderConfig cfg;
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.framerate = 30;
+    cfg.bitrate_kbps = 2000;
+    cfg.slices = 4;
+    cfg.codec = codec;
+
+    auto encoder = VideoEncoderFactory::Create(codec);
+    ASSERT_TRUE(encoder->Initialize(cfg));
+    const auto origin = std::chrono::steady_clock::now();
+    encoder->SetClockOrigin(origin);
+
+    auto make_frame = [&](int w, int h, int64_t offset_ms) {
+      CapturedVideoFrame f;
+      f.width = w;
+      f.height = h;
+      f.stride = w * 4;
+      f.data.assign(static_cast<size_t>(f.stride) * h, 0x60);
+      f.timestamp = origin + std::chrono::milliseconds(offset_ms);
+      return f;
+    };
+
+    auto verify_emitted = [&](const EncodedFrame& ef, uint32_t expected_fid, int64_t offset_ms) {
+      EXPECT_EQ(ef.frame_id, expected_fid);
+      EXPECT_EQ(ef.capture_time, origin + std::chrono::milliseconds(offset_ms));
+      const uint32_t expected_rtp = static_cast<uint32_t>((offset_ms * 1000LL * 90LL) / 1000LL);
+      EXPECT_EQ(ef.rtp_timestamp, expected_rtp);
+    };
+
+    uint32_t expected_fid = 0;
+    for (int64_t ms_off : {0LL, 17LL, 50LL, 66LL, 100LL}) {
+      EncodedFrame ef;
+      ASSERT_TRUE(encoder->Encode(make_frame(640, 360, ms_off), ef))
+          << "software slice-threaded encoder buffered frame at " << ms_off << " ms";
+      verify_emitted(ef, expected_fid++, ms_off);
+    }
+
+    // In-place SetBitrate must preserve frame_id and capture_time<->rtp parity.
+    encoder->SetBitrate(800);
+    for (int64_t ms_off : {116LL, 133LL, 150LL}) {
+      EncodedFrame ef;
+      ASSERT_TRUE(encoder->Encode(make_frame(640, 360, ms_off), ef));
+      verify_emitted(ef, expected_fid++, ms_off);
+    }
+
+    // Reconfigure (resolution + bitrate change) must preserve clock origin and
+    // monotonic frame IDs without dropping or misattributing timestamps.
+    cfg.width = 320;
+    cfg.height = 180;
+    cfg.bitrate_kbps = 600;
+    ASSERT_TRUE(encoder->Reconfigure(cfg));
+    for (int64_t ms_off : {183LL, 217LL, 250LL}) {
+      EncodedFrame ef;
+      ASSERT_TRUE(encoder->Encode(make_frame(320, 180, ms_off), ef));
+      verify_emitted(ef, expected_fid++, ms_off);
+    }
+  }
 }

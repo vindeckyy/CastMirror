@@ -65,6 +65,11 @@ Output:
 Control:
   --skip-appid-check       Do NOT run the app-ID drift preflight (loud warning)
   --dry-run                Run the preflight and print the plan, then exit
+  --generate-flash-beep <dir>  Generate deterministic 1080p60 + 48 kHz Flash-Beep MKV/MP4
+  --flash-duration-s <sec> Duration for --generate-flash-beep (default 15)
+  --flash-fps <fps>        FPS for --generate-flash-beep (default 60)
+  --analyze-capture <file> Analyze a Flash-Beep WAV/MKV/MP4 capture via soak_parse.py
+  --enforce-gates          Fail with exit code 2 if A/V sync pass gates fail
   --help, -h               Show this help
 EOF
 }
@@ -89,6 +94,11 @@ BUILD_DIR="${BUILD_DIR:-}"
 META=""
 SKIP_APPID_CHECK=0
 DRY_RUN=0
+GENERATE_FLASH_BEEP_DIR=""
+FLASH_DURATION_S="15"
+FLASH_FPS="60"
+ANALYZE_CAPTURE=""
+ENFORCE_GATES=0
 
 need_val() {
   if [[ $1 -lt 2 ]]; then
@@ -119,10 +129,67 @@ while [[ $# -gt 0 ]]; do
     --meta) need_val $# "$1"; META="$2"; shift 2 ;;
     --skip-appid-check) SKIP_APPID_CHECK=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --generate-flash-beep) need_val $# "$1"; GENERATE_FLASH_BEEP_DIR="$2"; shift 2 ;;
+    --flash-duration-s) need_val $# "$1"; FLASH_DURATION_S="$2"; shift 2 ;;
+    --flash-fps) need_val $# "$1"; FLASH_FPS="$2"; shift 2 ;;
+    --analyze-capture) need_val $# "$1"; ANALYZE_CAPTURE="$2"; shift 2 ;;
+    --enforce-gates) ENFORCE_GATES=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+PYTHON=()
+resolve_python() {
+  if command -v python3 >/dev/null 2>&1; then PYTHON=(python3); return 0; fi
+  if command -v python  >/dev/null 2>&1; then PYTHON=(python);  return 0; fi
+  if command -v py      >/dev/null 2>&1; then PYTHON=(py -3);   return 0; fi
+  return 1
+}
+
+if [[ -n "${GENERATE_FLASH_BEEP_DIR}" ]]; then
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo "Error: ffmpeg is required for --generate-flash-beep." >&2
+    exit 1
+  fi
+  if ! [[ "${FLASH_FPS}" =~ ^[0-9]+$ ]] || [[ "${FLASH_FPS}" -lt 2 ]]; then
+    echo "Error: --flash-fps must be an integer >= 2." >&2
+    exit 2
+  fi
+  if ! [[ "${FLASH_DURATION_S}" =~ ^[0-9]+$ ]] || [[ "${FLASH_DURATION_S}" -lt 2 ]]; then
+    echo "Error: --flash-duration-s must be an integer >= 2." >&2
+    exit 2
+  fi
+  mkdir -p "${GENERATE_FLASH_BEEP_DIR}"
+  HALF_FPS=$(( FLASH_FPS / 2 ))
+  END_FLASH_FRAME=$(( HALF_FPS + 2 ))
+  OUT_MKV="${GENERATE_FLASH_BEEP_DIR}/flash_beep_1080p${FLASH_FPS}.mkv"
+  OUT_MP4="${GENERATE_FLASH_BEEP_DIR}/flash_beep_1080p${FLASH_FPS}.mp4"
+  echo "[soak] generating ${FLASH_DURATION_S}s 1920x1080@${FLASH_FPS} + 48kHz Flash-Beep files..."
+  ffmpeg -v error -y \
+    -f lavfi -i "color=c=#101010:s=1920x1080:r=${FLASH_FPS}:d=${FLASH_DURATION_S}" \
+    -f lavfi -i "aevalsrc='0.75*sin(2*PI*1000*t)*between(mod(t,1.0),0.5,0.510)':s=48000:c=stereo:d=${FLASH_DURATION_S}" \
+    -vf "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='between(mod(n,${FLASH_FPS}),${HALF_FPS},${END_FLASH_FRAME})'" \
+    -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -g "${FLASH_FPS}" \
+    -c:a pcm_s16le "${OUT_MKV}"
+  ffmpeg -v error -y -i "${OUT_MKV}" -c:v copy -c:a aac -b:a 192k -movflags +faststart "${OUT_MP4}"
+  echo "[soak] generated: ${OUT_MKV}"
+  echo "[soak] generated: ${OUT_MP4}"
+  if [[ -z "${TARGET_DEVICE}" && -z "${ANALYZE_CAPTURE}" ]]; then
+    exit 0
+  fi
+fi
+
+if [[ -n "${ANALYZE_CAPTURE}" && -z "${TARGET_DEVICE}" ]]; then
+  if ! resolve_python; then
+    echo "Error: no python interpreter found (need python3, python or py)." >&2
+    exit 1
+  fi
+  ANALYZE_ARGS=( "${SCRIPT_DIR}/soak_parse.py" analyze-recording "${ANALYZE_CAPTURE}" )
+  [[ "${ENFORCE_GATES}" == "1" ]] && ANALYZE_ARGS+=( --enforce-gates )
+  "${PYTHON[@]}" "${ANALYZE_ARGS[@]}"
+  exit $?
+fi
 
 if [[ -z "${TARGET_DEVICE}" ]]; then
   echo "Error: --device <ip> is required (or set CASTMIRROR_TEST_DEVICE)." >&2
@@ -133,13 +200,6 @@ fi
 # ---------------------------------------------------------------------------
 # Interpreter / binary resolution
 # ---------------------------------------------------------------------------
-PYTHON=()
-resolve_python() {
-  if command -v python3 >/dev/null 2>&1; then PYTHON=(python3); return 0; fi
-  if command -v python  >/dev/null 2>&1; then PYTHON=(python);  return 0; fi
-  if command -v py      >/dev/null 2>&1; then PYTHON=(py -3);   return 0; fi
-  return 1
-}
 if ! resolve_python; then
   echo "Error: no python interpreter found (need python3, python or py)." >&2
   exit 1
@@ -227,8 +287,28 @@ SAFE_TARGET="$(printf '%s' "${TARGET_DEVICE}" | tr -c 'A-Za-z0-9._-' '-')"
 RUN_ID="${STAMP}-${SAFE_TARGET}"
 LOG="${OUT_DIR}/${RUN_ID}.log"
 SAMPLES="${OUT_DIR}/${RUN_ID}.samples.tsv"
+NDJSON_OUT="${OUT_DIR}/${RUN_ID}.ndjson"
 OUT_JSON="${OUT_DIR}/${RUN_ID}.json"
 OUT_SUMMARY="${OUT_DIR}/${RUN_ID}.summary.txt"
+
+NDJSON_CANDS=()
+if [[ -n "${CASTMIRROR_CONFIG_DIR:-}" ]]; then
+  NDJSON_CANDS+=( "${CASTMIRROR_CONFIG_DIR}/castmirror.ndjson" )
+fi
+NDJSON_CANDS+=(
+  "${XDG_CONFIG_HOME:-${HOME}/.config}/castmirror/castmirror.ndjson"
+  "${HOME}/.config/castmirror/castmirror.ndjson"
+  "${XDG_CONFIG_HOME:-${HOME}/.config}/CastMirror/castmirror.ndjson"
+)
+NDJSON_SRC=""
+NDJSON_START_LINES=0
+for cand in "${NDJSON_CANDS[@]}"; do
+  if [[ -f "${cand}" ]]; then
+    NDJSON_SRC="${cand}"
+    NDJSON_START_LINES="$(wc -l < "${cand}" | tr -d '[:space:]')"
+    break
+  fi
+done
 
 DURATION_SECONDS=$(( DURATION_MIN * 60 ))
 
@@ -236,10 +316,10 @@ LAUNCH_ARGS=( --device "${TARGET_DEVICE}" --preset "${PRESET}" )
 [[ -n "${BITRATE}" ]] && LAUNCH_ARGS+=( --bitrate "${BITRATE}" )
 [[ -n "${WINDOW_ID}" ]] && LAUNCH_ARGS+=( --window "${WINDOW_ID}" )
 
-echo "[soak] launching: ${BIN} ${LAUNCH_ARGS[*]}"
+echo "[soak] launching: CASTMIRROR_VERBOSE_JSON=1 ${BIN} ${LAUNCH_ARGS[*]}"
 echo "[soak] log: ${LOG}"
 
-"${BIN}" "${LAUNCH_ARGS[@]}" < /dev/null > "${LOG}" 2>&1 &
+CASTMIRROR_VERBOSE_JSON=1 "${BIN}" "${LAUNCH_ARGS[@]}" < /dev/null > "${LOG}" 2>&1 &
 CAST_PID=$!
 
 cleanup() {
@@ -289,6 +369,21 @@ fi
 cleanup
 trap - EXIT INT TERM
 
+if [[ -z "${NDJSON_SRC}" ]]; then
+  for cand in "${NDJSON_CANDS[@]}"; do
+    if [[ -f "${cand}" ]]; then
+      NDJSON_SRC="${cand}"
+      break
+    fi
+  done
+fi
+if [[ -n "${NDJSON_SRC}" && -f "${NDJSON_SRC}" ]]; then
+  NDJSON_END_LINES="$(wc -l < "${NDJSON_SRC}" | tr -d '[:space:]')"
+  if [[ "${NDJSON_END_LINES}" -gt "${NDJSON_START_LINES}" ]]; then
+    tail -n +"$((NDJSON_START_LINES + 1))" "${NDJSON_SRC}" > "${NDJSON_OUT}"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # Emit the machine-readable run record
 # ---------------------------------------------------------------------------
@@ -304,6 +399,9 @@ PARSE_ARGS=(
   --duration "${SECONDS}"
   --git-rev "$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 )
+[[ -s "${NDJSON_OUT}" ]] && PARSE_ARGS+=( --ndjson "${NDJSON_OUT}" )
+[[ -n "${ANALYZE_CAPTURE}" ]] && PARSE_ARGS+=( --analyze-recording "${ANALYZE_CAPTURE}" )
+[[ "${ENFORCE_GATES}" == "1" ]] && PARSE_ARGS+=( --enforce-gates )
 [[ -n "${META}" ]] && PARSE_ARGS+=( --meta "${META}" )
 [[ -n "${MODEL}" ]] && PARSE_ARGS+=( --model "${MODEL}" )
 [[ -n "${MD}" ]] && PARSE_ARGS+=( --md "${MD}" )

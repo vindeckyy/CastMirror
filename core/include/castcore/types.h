@@ -340,6 +340,9 @@ struct CapturedVideoFrame {
   // shared window was closed). The session uses this to fail gracefully
   // instead of stalling on the last frame.
   bool source_lost = false;
+  // Tagged true on startup synthetic placeholder frames so FramePacer lets the
+  // first real source timestamp anchor the timeline.
+  bool is_synthetic_seed = false;
 };
 
 // Raw Audio Frame (PCM 48kHz Stereo S16LE)
@@ -381,6 +384,8 @@ struct StreamStats {
   uint64_t video_frames_dropped_capture = 0;
   uint64_t video_queue_overruns = 0;
   std::string health_hint;
+  int32_t av_sync_offset_ms = 0;
+  int32_t av_sync_drift_us_per_s = 0;
 };
 
 // Options for one mirroring session (GUI / engine / session).

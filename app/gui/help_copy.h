@@ -108,9 +108,9 @@ inline constexpr const char* kAudioQualityHelp =
 
 inline constexpr const char* kSilenceTitle = N_("Mute computer speakers while streaming");
 inline constexpr const char* kSilenceHelp =
-    N_("Mutes this computer's own speakers so the room does not play the same audio twice. "
-       "This is a host-speaker setting, not the TV stream mute — use the Live tab's Mute TV "
-       "control to silence what the Cast device plays. Speaker volume is restored when stopped.");
+    N_("Not available with PulseAudio or PipeWire: this computer's monitor is tapped after the "
+       "speaker volume, so muting the speakers would also mute the sound sent to the TV. Use the "
+       "Live tab's Mute TV control to silence the Cast device, or mute the speakers yourself.");
 
 inline constexpr const char* kDelayTitle = N_("Target delay");
 inline constexpr const char* kDelayHelp =

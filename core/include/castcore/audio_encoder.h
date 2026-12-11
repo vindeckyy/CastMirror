@@ -5,6 +5,7 @@
 #include <vector>
 #include <memory>
 #include <chrono>
+#include <cstdint>
 
 namespace castcore {
 
@@ -29,6 +30,13 @@ class IAudioEncoder {
   virtual void SetClockOrigin(std::chrono::steady_clock::time_point origin) = 0;
 
   virtual const AudioEncoderConfig& GetConfig() const = 0;
+
+  // Returns the encoder's algorithmic lookahead in microseconds (already
+  // subtracted from emitted capture_time).
+  virtual int64_t GetLookaheadUs() const { return 0; }
+
+  // Returns the expected capture_time of the next contiguous audio frame.
+  virtual std::chrono::steady_clock::time_point GetExpectedNextCaptureTime() const { return {}; }
 };
 
 class AudioEncoderFactory {

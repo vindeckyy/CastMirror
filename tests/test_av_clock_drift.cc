@@ -3,11 +3,14 @@
 #include "castcore/audio_rate_tracker.h"
 #include "castcore/frame_pacer.h"
 #include "castcore/media_timeline.h"
+#include "castcore/win_time.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <deque>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -217,4 +220,47 @@ TEST(AudioClockServoTest, FastCardStaysLockedForTwoHours) {
   EXPECT_EQ(dropped, 0) << "the corrected timeline must not let a backlog build";
   EXPECT_LT(max_abs_error_us, 5000)
       << "audio content instants drifted " << max_abs_error_us << " us from the timeline";
+}
+
+TEST(AvClockDriftTest, WinTimeQpcAnd100nsHaveZeroSkewAcrossFrequencies) {
+  constexpr int64_t kOneHourSeconds = 3600;
+  constexpr int64_t kPriorUptimeSeconds = 36000;
+  constexpr int64_t kFrequenciesHz[] = {24000000LL, 3579545LL, 10000000LL};
+
+  for (int64_t qpc_freq : kFrequenciesHz) {
+    // Exact 1-hour uptime interval must yield 0 ns skew between raw QPC ticks
+    // (DXGI LastPresentTime) and 100-ns QPC position (WASAPI pu64QPCPosition).
+    const int64_t ticks_1hr = kOneHourSeconds * qpc_freq;
+    const int64_t qpc_100ns_1hr = kOneHourSeconds * 10000000LL;
+    const int64_t ticks_ns = castcore::QpcTicksDeltaToNs(ticks_1hr, qpc_freq);
+    const int64_t unit100ns_ns = castcore::Qpc100nsDeltaToNs(qpc_100ns_1hr);
+    EXPECT_EQ(ticks_ns, 3600000000000LL) << "freq=" << qpc_freq;
+    EXPECT_EQ(unit100ns_ns, 3600000000000LL) << "freq=" << qpc_freq;
+    EXPECT_EQ(ticks_ns - unit100ns_ns, 0LL) << "non-zero 1-hr skew at freq=" << qpc_freq;
+
+    // Non-zero session origin after 10 hours of prior OS uptime + fractional tick:
+    // stepping across 1 hour in 600 s + 16.666 ms increments keeps < 1 us skew.
+    const int64_t origin_ticks = kPriorUptimeSeconds * qpc_freq + (qpc_freq / 7);
+    const int64_t origin_100ns = castcore::ScaleQpcTicks(origin_ticks, qpc_freq, 10000000LL);
+    for (int step = 0; step <= 6; ++step) {
+      const int64_t elapsed_us = static_cast<int64_t>(step) * 600000000LL + 16666LL;
+      const int64_t cur_ticks =
+          origin_ticks + castcore::ScaleQpcTicks(elapsed_us, 1000000LL, qpc_freq);
+      const int64_t cur_100ns = origin_100ns + elapsed_us * 10LL;
+      const int64_t dxgi_ns = castcore::QpcTicksDeltaToNs(cur_ticks - origin_ticks, qpc_freq);
+      const int64_t wasapi_ns = castcore::Qpc100nsDeltaToNs(cur_100ns - origin_100ns);
+      EXPECT_LT(std::llabs(dxgi_ns - wasapi_ns), 1000LL)
+          << "skew exceeded 1 us at freq=" << qpc_freq << " step=" << step;
+    }
+
+    // Negative deltas stay symmetric and accurate.
+    EXPECT_EQ(castcore::QpcTicksDeltaToNs(-qpc_freq, qpc_freq), -1000000000LL);
+    EXPECT_EQ(castcore::Qpc100nsDeltaToNs(-10000000LL), -1000000000LL);
+  }
+
+  // Degenerate frequencies and extreme bounds clamp safely without overflow.
+  EXPECT_EQ(castcore::QpcTicksDeltaToNs(1000, 0), 0LL);
+  EXPECT_EQ(castcore::QpcTicksDeltaToNs(1000, -1), 0LL);
+  EXPECT_GT(castcore::Qpc100nsDeltaToNs(std::numeric_limits<int64_t>::max()), 0LL);
+  EXPECT_LT(castcore::Qpc100nsDeltaToNs(std::numeric_limits<int64_t>::min()), 0LL);
 }

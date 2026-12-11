@@ -700,7 +700,8 @@ void DisplayCaptureWgc::WindowCaptureLoop() {
   } com_guard{SUCCEEDED(com_hr)};
 
   FramePacer pacer;
-  pacer.SetTargetFps(target_fps_);
+  pacer.Reset(std::chrono::steady_clock::now());
+  pacer.SetTargetFps(target_fps_.load());
 
   // Where the window sits on screen, for pointer compositing.
   auto window_origin = [this]() {
@@ -709,44 +710,46 @@ void DisplayCaptureWgc::WindowCaptureLoop() {
   };
 
   while (running_) {
-    const auto frame_start = std::chrono::steady_clock::now();
     pacer.SetTargetFps(target_fps_.load());
-    const auto interval = std::chrono::microseconds(1000000 / pacer.TargetFps());
 
-    EmitPacedFrame(pacer.Tick(frame_start));
+    // Wait to the cadence deadline first, then pull the newest WGC frame and
+    // emit immediately so frames are neither spun at 144 Hz nor held +1 tick.
+    const auto wait_now = std::chrono::steady_clock::now();
+    auto wake = pacer.NextTick();
+    const auto poll_cap = wait_now + std::chrono::milliseconds(100);
+    if (wake > poll_cap) wake = poll_cap;
+    if (wake > wait_now) {
+      std::this_thread::sleep_until(wake);
+    }
+    if (!running_) break;
 
+    const auto check_now = std::chrono::steady_clock::now();
     if (!IsWindow(target_hwnd_)) {
-      EmitSourceLost(frame_start);
+      EmitSourceLost(check_now);
       LOG_WARN << "Capture window closed; stopping window capture";
       break;
     }
-    if (IsIconic(target_hwnd_)) {
-      // A minimised window produces no frames; keep re-sending the last one.
-      std::this_thread::sleep_for(interval);
-      continue;
+    if (!IsIconic(target_hwnd_)) {
+      CapturedVideoFrame frame;
+      // Refill a buffer the pacer has already superseded instead of allocating and
+      // zero-filling a full frame per capture; the source only reallocates when the
+      // recycled buffer is the wrong size.
+      frame.data = pacer.TakeSupersededBuffer();
+      const WgcWindowSource::FrameResult got = wgc_window_->TryGetFrame(&frame);
+      if (got == WgcWindowSource::FrameResult::kFrame) {
+        const POINT origin = window_origin();
+        pacer.Submit(std::move(frame), origin.x, origin.y);
+      } else if (got == WgcWindowSource::FrameResult::kFailed) {
+        // The window still exists but the capture itself is gone (pool closed,
+        // device removed). Re-sending the last frame would freeze the picture
+        // without the session ever noticing, so report the source lost instead.
+        EmitSourceLost(std::chrono::steady_clock::now());
+        LOG_WARN << "Windows.Graphics.Capture stopped delivering frames; stopping window capture";
+        break;
+      }
     }
 
-    CapturedVideoFrame frame;
-    // Refill a buffer the pacer has already superseded instead of allocating and
-    // zero-filling a full frame per capture; the source only reallocates when the
-    // recycled buffer is the wrong size.
-    frame.data = pacer.TakeSupersededBuffer();
-    const WgcWindowSource::FrameResult got = wgc_window_->TryGetFrame(&frame);
-    if (got == WgcWindowSource::FrameResult::kFrame) {
-      const POINT origin = window_origin();
-      pacer.Submit(std::move(frame), origin.x, origin.y);
-    } else if (got == WgcWindowSource::FrameResult::kFailed) {
-      // The window still exists but the capture itself is gone (pool closed,
-      // device removed). Re-sending the last frame would freeze the picture
-      // without the session ever noticing, so report the source lost instead.
-      EmitSourceLost(frame_start);
-      LOG_WARN << "Windows.Graphics.Capture stopped delivering frames; stopping window capture";
-      break;
-    } else {
-      // Nothing new: wait a short slice so the next pacer tick lands on time.
-      const int wait_ms = pacer.WaitSliceMs(std::chrono::steady_clock::now());
-      std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(wait_ms, 1, 8)));
-    }
+    EmitPacedFrame(pacer.Tick(std::chrono::steady_clock::now()));
   }
   running_ = false;
 }
@@ -766,127 +769,15 @@ void DisplayCaptureWgc::CaptureLoop() {
   // Consecutive duplication rebuild failures; reset on success. Owned by the
   // rebuild guard in the loop below.
   int dupl_retries = 0;
+  bool initial_acquire_tried = false;
   FramePacer pacer;
-  pacer.SetTargetFps(target_fps_);
+  pacer.Reset(std::chrono::steady_clock::now());
+  pacer.SetTargetFps(target_fps_.load());
 
-  while (running_) {
-    auto frame_start = std::chrono::steady_clock::now();
-
-    pacer.SetTargetFps(target_fps_.load());
-    const auto interval = std::chrono::microseconds(1000000 / pacer.TargetFps());
-
-    // Cadence emit: newest frame if one arrived since the last tick, otherwise
-    // the previous frame again. The pacer owns the pixels, so a re-send reaches
-    // the session without a buffer copy; only the cursor and latency HUD need a
-    // private copy to draw into.
-    FramePacer::Decision emit = pacer.Tick(frame_start);
-    EmitPacedFrame(emit);
-
-    // Window mode: keep the crop rect fresh (moves/resizes) and detect the
-    // window closing or sliding onto a different output.
-    RECT crop{};
-    if (target_hwnd_) {
-      if (!IsWindow(target_hwnd_)) {
-        EmitSourceLost(frame_start);
-        LOG_WARN << "Capture window closed; stopping window capture";
-        break;
-      }
-      if (IsIconic(target_hwnd_)) {
-        // Minimized windows have no composited image to capture. Hold the
-        // cadence (the emit block re-sends the last frame) instead of stalling
-        // the session with a long sleep.
-        std::this_thread::sleep_for(interval);
-        continue;
-      }
-      const RECT wr = VisibleWindowRect(target_hwnd_);
-      int best = OutputIndexForRect(wr);
-      if (best >= 0 && best != output_index_) {
-        LOG_INFO << "Capture window moved to output " << best << "; switching duplication";
-        output_index_ = best;
-        // Rebuilt by the retry guard before the next acquire, so a failed
-        // switch never reaches AcquireNextFrame with a null duplication.
-        desk_dupl_.Reset();
-        continue;
-      }
-      crop.left = std::max(wr.left, output_rect_.left);
-      crop.top = std::max(wr.top, output_rect_.top);
-      crop.right = std::min(wr.right, output_rect_.right);
-      crop.bottom = std::min(wr.bottom, output_rect_.bottom);
-      if (crop.right - crop.left < 2 || crop.bottom - crop.top < 2) {
-        // Window entirely off this output (mid-drag); wait for it to settle.
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
-        continue;
-      }
-    } else {
-      crop = output_rect_;
-    }
-
-    // Desktop duplication only signals on change, so a desktop that is already
-    // static when capture starts would deliver nothing at all — not even one
-    // frame to re-send. Seed a black placeholder of the crop size so the stream
-    // starts on cadence; the first real capture replaces it.
-    if (!pacer.HasFrame()) {
-      const int seed_w = (crop.right - crop.left) & ~1;
-      const int seed_h = (crop.bottom - crop.top) & ~1;
-      if (seed_w > 0 && seed_h > 0) {
-        CapturedVideoFrame seed;
-        seed.width = seed_w;
-        seed.height = seed_h;
-        seed.stride = seed_w * 4;
-        seed.timestamp = frame_start;
-        seed.data.assign(static_cast<size_t>(seed.stride) * seed_h, 0);
-        pacer.Submit(std::move(seed), crop.left, crop.top);
-      }
-    }
-
-    // Loop invariant: AcquireNextFrame requires a live duplication, and every
-    // path that can lose one (mode change, TDR, window moved outputs) drops it
-    // and jumps back here. This is the single rebuild site, so a failed
-    // rebuild can never fall through to the acquire below and dereference a
-    // null duplication, and the retry budget covers every path.
-    if (!desk_dupl_) {
-      if (dupl_retries >= kMaxDuplicationRetries) {
-        LOG_ERROR << "Desktop duplication unavailable after " << dupl_retries
-                  << " attempts; stopping capture";
-        if (target_hwnd_) EmitSourceLost(frame_start);
-        break;
-      }
-      ++dupl_retries;
-      if (CreateDuplication()) {
-        dupl_retries = 0;
-      } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds(kDuplicationRetryMs));
-      }
-      continue;
-    }
-
-    // Wait budget for the acquire: measured after the cadence tick so the call
-    // blocks until the next tick instead of returning immediately on a tick
-    // iteration and needing a second loop pass to do the real wait.
-    const int wait_ms = pacer.WaitSliceMs(std::chrono::steady_clock::now());
-
-    DXGI_OUTDUPL_FRAME_INFO frame_info{};
-    Microsoft::WRL::ComPtr<IDXGIResource> desktop_res;
-    HRESULT hr =
-        desk_dupl_->AcquireNextFrame(static_cast<UINT>(wait_ms), &frame_info, &desktop_res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-      // Desktop unchanged: the cadence emit block re-sends the last frame.
-      continue;
-    }
-    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
-      // Mode change / desktop switch / TDR: drop the duplication and let the
-      // retry guard below rebuild it. One recreate site means one failure
-      // budget and one place that guarantees a live pointer before the acquire.
-      LOG_WARN << "DXGI duplication lost (hr=0x" << std::hex << hr << std::dec << "); re-creating";
-      desk_dupl_.Reset();
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      continue;
-    }
-    if (FAILED(hr)) {
-      LOG_ERROR << "AcquireNextFrame failed: hr=0x" << std::hex << hr << std::dec;
-      break;
-    }
-
+  auto process_acquired = [&](const DXGI_OUTDUPL_FRAME_INFO& frame_info,
+                              const Microsoft::WRL::ComPtr<IDXGIResource>& desktop_res,
+                              const RECT& crop,
+                              std::chrono::steady_clock::time_point fallback_now) -> bool {
     // Content timestamp: DXGI reports the QPC time of the desktop present in
     // LastPresentTime. Mapping it (rather than stamping "now") puts video on
     // the same source timeline as WASAPI's QPC-based audio timestamps, which
@@ -894,15 +785,14 @@ void DisplayCaptureWgc::CaptureLoop() {
     //
     // A cursor-only update has no present time. Its pixels differ from the last
     // frame only in the cursor, so the desktop content instant is unchanged and
-    // the previous present time is the honest value. Stamping wall clock here
-    // would inject the present lag (~20 ms ahead of the source timeline) back
-    // into the video clock on every mouse move.
+    // the previous present time is the honest value.
     if (frame_info.AccumulatedFrames > 0 && frame_info.LastPresentTime.QuadPart != 0) {
       last_present_ts_ =
           QpcTicksToSteadyClock(static_cast<uint64_t>(frame_info.LastPresentTime.QuadPart));
       have_last_present_ts_ = true;
     }
-    const auto frame_ts = have_last_present_ts_ ? last_present_ts_ : frame_start;
+    const bool synthetic_ts = !have_last_present_ts_;
+    const auto frame_ts = have_last_present_ts_ ? last_present_ts_ : fallback_now;
 
     // Periodic diagnostic: how old is the desktop image when we acquire it?
     // Video and audio (WASAPI QPC position) timestamps both reference the
@@ -925,7 +815,7 @@ void DisplayCaptureWgc::CaptureLoop() {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> desktop_tex;
     if (FAILED(desktop_res.As(&desktop_tex)) || !desktop_tex) {
       desk_dupl_->ReleaseFrame();
-      continue;
+      return false;
     }
 
     D3D11_TEXTURE2D_DESC desc;
@@ -951,7 +841,7 @@ void DisplayCaptureWgc::CaptureLoop() {
                   << "; stopping capture instead of sending a corrupted picture";
         desk_dupl_->ReleaseFrame();
         running_ = false;
-        continue;
+        return false;
     }
     if (source_format != last_logged_format_) {
       LOG_INFO << "Desktop surface format " << static_cast<int>(desc.Format)
@@ -971,43 +861,33 @@ void DisplayCaptureWgc::CaptureLoop() {
       staging_tex_.Reset();
       if (FAILED(d3d_device_->CreateTexture2D(&sd, nullptr, &staging_tex_))) {
         desk_dupl_->ReleaseFrame();
-        continue;
+        return false;
       }
       staging_w_ = desc.Width;
       staging_h_ = desc.Height;
     }
     d3d_context_->CopyResource(staging_tex_.Get(), desktop_tex.Get());
 
+    bool submitted = false;
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (SUCCEEDED(d3d_context_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
       // Crop rect in texture coordinates (output-local). Every edge is snapped
-      // to even: 4:2:0 chroma is subsampled 2x2, so an odd origin or size would
-      // hand the encoder chroma planes that do not line up with the luma rows it
-      // was given (a one-pixel skew, and for odd `cy` an out-of-bounds read on
-      // the final row). RECT members are LONG, so each extent is narrowed to
-      // int before meeting the staging dimensions: std::min cannot deduce one
-      // type across (long, int).
+      // to even for 4:2:0 chroma alignment.
       int cx = static_cast<int>(crop.left - output_rect_.left) & ~1;
       int cy = static_cast<int>(crop.top - output_rect_.top) & ~1;
-      int cw = std::min(static_cast<int>(crop.right - crop.left), staging_w_ - cx) & ~1;
-      int ch = std::min(static_cast<int>(crop.bottom - crop.top), staging_h_ - cy) & ~1;
+      int cw = (std::min)(static_cast<int>(crop.right - crop.left), staging_w_ - cx) & ~1;
+      int ch = (std::min)(static_cast<int>(crop.bottom - crop.top), staging_h_ - cy) & ~1;
 
       if (cw > 0 && ch > 0) {
-        // Reuse the buffer of a frame the pacer has already superseded.
-        // Without this, every capture allocated and zero-filled a full BGRA
-        // frame (8.3 MB at 1080p) only for the row loop below to overwrite all
-        // of it: a third full-frame pass, ~0.5 GB/s on a 1080p60 stream. In the
-        // steady state two buffers alternate and nothing is allocated at all.
         CapturedVideoFrame vf;
         vf.data = pacer.TakeSupersededBuffer();
         vf.width = cw;
         vf.height = ch;
         vf.stride = cw * 4;
-        // resize() runs only when the recycled buffer is the wrong size (a mode
-        // or resolution change), so it costs nothing on the steady-state path.
         const size_t needed = static_cast<size_t>(vf.stride) * ch;
         if (vf.data.size() != needed) vf.data.resize(needed);
         vf.timestamp = frame_ts;
+        vf.is_synthetic_seed = synthetic_ts;
         const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) +
                              static_cast<size_t>(cy) * mapped.RowPitch +
                              static_cast<size_t>(cx) * source_bytes_per_pixel;
@@ -1020,21 +900,161 @@ void DisplayCaptureWgc::CaptureLoop() {
                        static_cast<size_t>(vf.stride));
 
         d3d_context_->Unmap(staging_tex_.Get(), 0);
-
-        // Stage for the pacer: it decides on which tick this frame goes out.
         pacer.Submit(std::move(vf), crop.left, crop.top);
+        submitted = true;
       } else {
         d3d_context_->Unmap(staging_tex_.Get(), 0);
       }
     }
 
     desk_dupl_->ReleaseFrame();
+    return submitted;
+  };
 
-    // Pace the tail of the tick towards the cadence; the pacer's deadline is
-    // authoritative so a fast capture never drifts ahead of it.
+  while (running_) {
+    const auto frame_start = std::chrono::steady_clock::now();
+
+    pacer.SetTargetFps(target_fps_.load());
+    const auto interval = std::chrono::microseconds(1000000 / pacer.TargetFps());
+
+    // Window mode: keep the crop rect fresh (moves/resizes) and detect the
+    // window closing or sliding onto a different output.
+    RECT crop{};
+    if (target_hwnd_) {
+      if (!IsWindow(target_hwnd_)) {
+        EmitSourceLost(frame_start);
+        LOG_WARN << "Capture window closed; stopping window capture";
+        break;
+      }
+      if (IsIconic(target_hwnd_)) {
+        auto wake = pacer.NextTick();
+        const auto poll_cap = frame_start + std::chrono::milliseconds(100);
+        if (wake > poll_cap) wake = poll_cap;
+        if (wake > frame_start) {
+          std::this_thread::sleep_until(wake);
+        }
+        EmitPacedFrame(pacer.Tick(std::chrono::steady_clock::now()));
+        continue;
+      }
+      const RECT wr = VisibleWindowRect(target_hwnd_);
+      int best = OutputIndexForRect(wr);
+      if (best >= 0 && best != output_index_) {
+        LOG_INFO << "Capture window moved to output " << best << "; switching duplication";
+        output_index_ = best;
+        desk_dupl_.Reset();
+        continue;
+      }
+      crop.left = (std::max)(wr.left, output_rect_.left);
+      crop.top = (std::max)(wr.top, output_rect_.top);
+      crop.right = (std::min)(wr.right, output_rect_.right);
+      crop.bottom = (std::min)(wr.bottom, output_rect_.bottom);
+      if (crop.right - crop.left < 2 || crop.bottom - crop.top < 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        EmitPacedFrame(pacer.Tick(std::chrono::steady_clock::now()));
+        continue;
+      }
+    } else {
+      crop = output_rect_;
+    }
+
+    // Loop invariant: AcquireNextFrame requires a live duplication.
+    if (!desk_dupl_) {
+      if (dupl_retries >= kMaxDuplicationRetries) {
+        LOG_ERROR << "Desktop duplication unavailable after " << dupl_retries
+                  << " attempts; stopping capture";
+        if (target_hwnd_) EmitSourceLost(frame_start);
+        break;
+      }
+      ++dupl_retries;
+      if (CreateDuplication()) {
+        dupl_retries = 0;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kDuplicationRetryMs));
+      }
+      continue;
+    }
+
+    // Try acquiring a real desktop frame once before seeding a black placeholder
+    // so active screens anchor directly on DWM's LastPresentTime instead of
+    // wall clock. Static screens fall back to a synthetic seed after 100 ms.
+    if (!pacer.HasFrame() && !initial_acquire_tried) {
+      initial_acquire_tried = true;
+      DXGI_OUTDUPL_FRAME_INFO init_info{};
+      Microsoft::WRL::ComPtr<IDXGIResource> init_res;
+      const HRESULT init_hr = desk_dupl_->AcquireNextFrame(100, &init_info, &init_res);
+      if (init_hr == S_OK) {
+        if (process_acquired(init_info, init_res, crop, frame_start)) {
+          const auto emit_now = std::chrono::steady_clock::now();
+          pacer.ForceEmitDeadline(emit_now);
+          EmitPacedFrame(pacer.Tick(emit_now));
+        }
+        continue;
+      }
+      if (init_hr == DXGI_ERROR_ACCESS_LOST || init_hr == DXGI_ERROR_INVALID_CALL) {
+        LOG_WARN << "DXGI duplication lost during initial acquire (hr=0x" << std::hex << init_hr
+                 << std::dec << "); re-creating";
+        desk_dupl_.Reset();
+        initial_acquire_tried = false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        continue;
+      }
+      if (FAILED(init_hr) && init_hr != DXGI_ERROR_WAIT_TIMEOUT) {
+        LOG_ERROR << "Initial AcquireNextFrame failed: hr=0x" << std::hex << init_hr << std::dec;
+        break;
+      }
+      const int seed_w = (crop.right - crop.left) & ~1;
+      const int seed_h = (crop.bottom - crop.top) & ~1;
+      if (seed_w > 0 && seed_h > 0) {
+        const auto seed_now = std::chrono::steady_clock::now();
+        CapturedVideoFrame seed;
+        seed.width = seed_w;
+        seed.height = seed_h;
+        seed.stride = seed_w * 4;
+        seed.timestamp = seed_now - interval;
+        seed.is_synthetic_seed = true;
+        seed.data.assign(static_cast<size_t>(seed.stride) * seed_h, 0);
+        pacer.Submit(std::move(seed), crop.left, crop.top);
+        pacer.ForceEmitDeadline(seed_now);
+        EmitPacedFrame(pacer.Tick(seed_now));
+      }
+      continue;
+    }
+
+    const int wait_ms = pacer.WaitSliceMs(std::chrono::steady_clock::now());
+
+    DXGI_OUTDUPL_FRAME_INFO frame_info{};
+    Microsoft::WRL::ComPtr<IDXGIResource> desktop_res;
+    const HRESULT hr =
+        desk_dupl_->AcquireNextFrame(static_cast<UINT>(wait_ms), &frame_info, &desktop_res);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+      auto now = std::chrono::steady_clock::now();
+      const auto remaining = pacer.NextTick() - now;
+      if (remaining > std::chrono::steady_clock::duration::zero() &&
+          remaining < std::chrono::milliseconds(2)) {
+        std::this_thread::sleep_until(pacer.NextTick());
+        now = std::chrono::steady_clock::now();
+      }
+      EmitPacedFrame(pacer.Tick(now));
+      continue;
+    }
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
+      LOG_WARN << "DXGI duplication lost (hr=0x" << std::hex << hr << std::dec << "); re-creating";
+      desk_dupl_.Reset();
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      continue;
+    }
+    if (FAILED(hr)) {
+      LOG_ERROR << "AcquireNextFrame failed: hr=0x" << std::hex << hr << std::dec;
+      break;
+    }
+
+    const bool submitted = process_acquired(frame_info, desktop_res, crop, frame_start);
     const auto now = std::chrono::steady_clock::now();
-    if (now < pacer.NextTick()) {
-      std::this_thread::sleep_for(pacer.NextTick() - now);
+    if (submitted && (now >= pacer.NextTick() || now >= pacer.LastEmitNow() + interval * 3 / 4)) {
+      pacer.ForceEmitDeadline(now);
+      EmitPacedFrame(pacer.Tick(now));
+    } else if (!submitted && now >= pacer.NextTick()) {
+      EmitPacedFrame(pacer.Tick(now));
     }
   }
   running_ = false;

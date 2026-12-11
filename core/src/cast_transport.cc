@@ -11,8 +11,13 @@
 #include <cmath>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <mmsystem.h>
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -52,6 +57,47 @@ uint32_t PayloadOctetCount(const std::vector<uint8_t>& packet) {
 }
 
 }  // namespace
+
+CastTransport::NtpAnchor CastTransport::SampleNtpAnchor() {
+  NtpAnchor anchor;
+  auto best_span = std::chrono::steady_clock::duration::max();
+  for (int i = 0; i < 3; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto sys = std::chrono::system_clock::now();
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto span = t1 - t0;
+    if (span >= std::chrono::steady_clock::duration::zero() && span < best_span) {
+      best_span = span;
+      anchor.steady_origin = t0 + span / 2;
+      anchor.wall_origin_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(sys.time_since_epoch()).count();
+      anchor.valid = true;
+    }
+  }
+  return anchor;
+}
+
+int64_t CastTransport::NtpUnixUsAtLocked(std::chrono::steady_clock::time_point now) const {
+  if (ntp_anchor_.valid) {
+    const int64_t elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(now - ntp_anchor_.steady_origin)
+            .count();
+    return ntp_anchor_.wall_origin_us + elapsed_us;
+  }
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+uint32_t CastTransport::CurrentNtpMid32() const {
+  std::lock_guard<std::mutex> lock(send_mutex_);
+  const auto now = std::chrono::steady_clock::now();
+  const int64_t ntp_unix_us = NtpUnixUsAtLocked(now);
+  const uint64_t unix_us = ntp_unix_us > 0 ? static_cast<uint64_t>(ntp_unix_us) : 0ULL;
+  const uint32_t unix_seconds = static_cast<uint32_t>(unix_us / 1000000ULL);
+  const uint32_t fraction = static_cast<uint32_t>(((unix_us % 1000000ULL) * 65536ULL) / 1000000ULL);
+  return ((unix_seconds + 2208988800u) << 16) | (fraction & 0xFFFFu);
+}
 
 CastTransport::CastTransport() = default;
 
@@ -178,6 +224,16 @@ bool CastTransport::Start(const std::string& receiver_ip, uint16_t receiver_udp_
   }
 #endif
 
+#if defined(_WIN32)
+  if (!timer_period_active_ && timeBeginPeriod(1) == TIMERR_NOERROR) {
+    timer_period_active_ = true;
+  }
+#endif
+  {
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    ntp_anchor_ = SampleNtpAnchor();
+  }
+
   running_ = true;
   receive_thread_ = std::thread(&CastTransport::ReceiveLoop, this);
   return true;
@@ -207,6 +263,12 @@ void CastTransport::Stop() {
   if (receive_thread_.joinable()) {
     receive_thread_.join();
   }
+#if defined(_WIN32)
+  if (timer_period_active_) {
+    timeEndPeriod(1);
+    timer_period_active_ = false;
+  }
+#endif
   {
     std::lock_guard<std::mutex> lock(send_mutex_);
     if (socket_fd_ >= 0) {
@@ -216,6 +278,7 @@ void CastTransport::Stop() {
     pacing_tokens_ = static_cast<double>(kPacingMaxBurst);
     pacing_last_refill_ = std::chrono::steady_clock::time_point{};
     sr_state_.clear();
+    ntp_anchor_ = NtpAnchor{};
   }
 
   {
@@ -240,6 +303,11 @@ void CastTransport::SetPliCallback(PliCallback callback) {
 void CastTransport::SetFeedbackCallback(FeedbackCallback callback) {
   std::lock_guard<std::mutex> lock(callback_mutex_);
   feedback_callback_ = std::move(callback);
+}
+
+void CastTransport::SetSenderReportCallback(SenderReportCallback callback) {
+  std::lock_guard<std::mutex> lock(callback_mutex_);
+  sr_callback_ = std::move(callback);
 }
 
 bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
@@ -300,29 +368,37 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
   for (const auto& pkt : packets) {
     if (!running_.load()) break;
 
-    // Pace transmission so packet bursts across any 2ms window do not exceed kPacingMaxBurst
-    while (running_.load()) {
-      bool acquired = false;
-      double wait_ms = 0.0;
-      {
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        if (!running_.load() || socket_fd_ < 0) {
-          return false;
+    const bool is_audio_packet =
+        !is_video_frame || (pkt.data.size() >= 2 && (pkt.data[1] & 0x7F) == 127);
+
+    // Pace video bursts so they do not exceed kPacingMaxBurst across any 2ms
+    // window. Audio frames (PT 127) bypass the token bucket so real-time audio
+    // never stalls behind a multi-packet video IDR burst.
+    if (!is_audio_packet) {
+      while (running_.load()) {
+        bool acquired = false;
+        double wait_ms = 0.0;
+        {
+          std::lock_guard<std::mutex> lock(send_mutex_);
+          if (!running_.load() || socket_fd_ < 0) {
+            return false;
+          }
+          if (ConsumePacingTokens(1)) {
+            acquired = true;
+          } else {
+            constexpr double refill_rate_per_ms =
+                static_cast<double>(kPacingMaxBurst) / static_cast<double>(kPacingIntervalMs);
+            wait_ms = (1.0 - pacing_tokens_) / refill_rate_per_ms;
+            if (wait_ms < 0.05) wait_ms = 0.05;
+          }
         }
-        if (ConsumePacingTokens(1)) {
-          acquired = true;
-        } else {
-          constexpr double refill_rate_per_ms =
-              static_cast<double>(kPacingMaxBurst) / static_cast<double>(kPacingIntervalMs);
-          wait_ms = (1.0 - pacing_tokens_) / refill_rate_per_ms;
-          if (wait_ms < 0.05) wait_ms = 0.05;
+        if (acquired) {
+          break;
         }
+        // Sleep without holding send_mutex_ so prioritized retransmissions and audio can execute
+        // immediately
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(wait_ms));
       }
-      if (acquired) {
-        break;
-      }
-      // Sleep without holding send_mutex_ so prioritized retransmissions can execute immediately
-      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(wait_ms));
     }
 
     if (!running_.load()) break;
@@ -341,17 +417,35 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
     }
   }
 
+  SentSenderReportInfo sent_sr;
   if (packets_sent_ok > 0) {
     // Audio is negotiated at 1/48000 and video at 1/90000 (mirroring_negotiator).
     const int rtp_timebase = is_video_frame ? 90000 : 48000;
-    std::lock_guard<std::mutex> lock(send_mutex_);
-    if (running_.load() && socket_fd_ >= 0) {
-      MaybeSendSenderReport(ssrc,
-                            rtp_ts,
-                            packets[0].capture_time,
-                            rtp_timebase,
-                            packets_sent_ok,
-                            payload_octets_this_frame);
+    {
+      std::lock_guard<std::mutex> lock(send_mutex_);
+      if (running_.load() && socket_fd_ >= 0) {
+        sent_sr = MaybeSendSenderReport(ssrc,
+                                        rtp_ts,
+                                        packets[0].capture_time,
+                                        rtp_timebase,
+                                        packets_sent_ok,
+                                        payload_octets_this_frame);
+      }
+    }
+    if (sent_sr.sent) {
+      SenderReportCallback sr_cb;
+      {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        sr_cb = sr_callback_;
+      }
+      if (sr_cb) {
+        sr_cb(sent_sr.ssrc,
+              sent_sr.sr_ntp_unix_us,
+              sent_sr.sr_rtp,
+              sent_sr.frame_rtp,
+              sent_sr.frame_capture_us,
+              sent_sr.send_steady_us);
+      }
     }
   }
 
@@ -388,11 +482,11 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
   return packets_sent_ok > 0;
 }
 
-void CastTransport::MaybeSendSenderReport(uint32_t ssrc, uint32_t rtp_timestamp,
-                                          std::chrono::steady_clock::time_point capture_time,
-                                          int rtp_timebase, uint32_t packets_just_sent,
-                                          uint32_t octets_just_sent) {
-  if (ssrc == 0 || socket_fd_ < 0) return;
+CastTransport::SentSenderReportInfo CastTransport::MaybeSendSenderReport(
+    uint32_t ssrc, uint32_t rtp_timestamp, std::chrono::steady_clock::time_point capture_time,
+    int rtp_timebase, uint32_t packets_just_sent, uint32_t octets_just_sent) {
+  SentSenderReportInfo info;
+  if (ssrc == 0 || socket_fd_ < 0) return info;
 
   auto& st = sr_state_[ssrc];
   st.last_rtp_timestamp = rtp_timestamp;
@@ -401,8 +495,9 @@ void CastTransport::MaybeSendSenderReport(uint32_t ssrc, uint32_t rtp_timestamp,
 
   auto now = std::chrono::steady_clock::now();
   if (st.last_sr.time_since_epoch().count() != 0 &&
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_sr).count() < 40) {
-    return;
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_sr).count() <
+          kSenderReportIntervalMs) {
+    return info;
   }
   st.last_sr = now;
 
@@ -416,7 +511,10 @@ void CastTransport::MaybeSendSenderReport(uint32_t ssrc, uint32_t rtp_timestamp,
   // the stream that much late. Video waits for DXGI, the pacer and the encoder
   // (tens of ms) while WASAPI stamps sit at or ahead of now, so the picture
   // trailed the sound for the whole session.
-  const auto ntp_time = std::chrono::system_clock::now();
+  //
+  // NTP is derived from the session-anchored steady_clock origin (NtpAnchor)
+  // so host OS NTP steps or slews never split audio and video SRs.
+  const int64_t ntp_unix_us = NtpUnixUsAtLocked(now);
   uint32_t rtp_now = rtp_timestamp;
   if (capture_time.time_since_epoch().count() != 0) {
     // Negative for audio stamped ahead of now; the uint32 wrap subtracts.
@@ -425,9 +523,7 @@ void CastTransport::MaybeSendSenderReport(uint32_t ssrc, uint32_t rtp_timestamp,
     rtp_now += static_cast<uint32_t>(age_us * rtp_timebase / 1000000);
   }
 
-  auto unix_time = ntp_time.time_since_epoch();
-  uint64_t unix_us = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::microseconds>(unix_time).count());
+  const uint64_t unix_us = ntp_unix_us > 0 ? static_cast<uint64_t>(ntp_unix_us) : 0ULL;
   uint32_t ntp_sec = static_cast<uint32_t>((unix_us / 1000000ULL) + 2208988800ULL);
   uint32_t ntp_frac = static_cast<uint32_t>(((unix_us % 1000000ULL) << 32) / 1000000ULL);
 
@@ -461,12 +557,27 @@ void CastTransport::MaybeSendSenderReport(uint32_t ssrc, uint32_t rtp_timestamp,
   sr[26] = static_cast<uint8_t>((st.octets >> 8) & 0xFF);
   sr[27] = static_cast<uint8_t>(st.octets & 0xFF);
 
-  sendto(socket_fd_,
-         reinterpret_cast<const char*>(sr),
-         sizeof(sr),
-         kDontWait,
-         reinterpret_cast<const struct sockaddr*>(&dest_addr_),
-         sizeof(dest_addr_));
+  const int64_t sent_bytes = sendto(socket_fd_,
+                                    reinterpret_cast<const char*>(sr),
+                                    sizeof(sr),
+                                    kDontWait,
+                                    reinterpret_cast<const struct sockaddr*>(&dest_addr_),
+                                    sizeof(dest_addr_));
+  if (sent_bytes >= 0) {
+    info.sent = true;
+    info.ssrc = ssrc;
+    info.sr_ntp_unix_us = ntp_unix_us;
+    info.sr_rtp = rtp_now;
+    info.frame_rtp = rtp_timestamp;
+    info.frame_capture_us =
+        (capture_time.time_since_epoch().count() != 0)
+            ? std::chrono::duration_cast<std::chrono::microseconds>(capture_time.time_since_epoch())
+                  .count()
+            : 0;
+    info.send_steady_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+  }
+  return info;
 }
 
 bool CastTransport::SendDatagram(const uint8_t* data, size_t length) {
@@ -584,7 +695,12 @@ void CastTransport::RetransmitPacket(uint32_t ssrc, uint32_t frame_id, uint16_t 
     std::lock_guard<std::mutex> slock(send_mutex_);
     if (socket_fd_ >= 0) {
       for (const auto& pkt : to_send) {
-        SendDatagram(pkt.data.data(), pkt.data.size());
+        if (SendDatagram(pkt.data.data(), pkt.data.size()) && ssrc != 0) {
+          // RFC 3550 6.4.1: Sender's packet/octet counts include retransmissions.
+          auto& st = sr_state_[ssrc];
+          st.packets += 1;
+          st.octets += PayloadOctetCount(pkt.data);
+        }
       }
     }
   }
@@ -704,9 +820,10 @@ void CastTransport::ReceiveLoop() {
       last_by_ssrc = last_sent_frame_id_;
     }
 
+    const uint32_t now_mid32 = CurrentNtpMid32();
     RtcpFeedback feedback;
     bool parsed = RtcpParser::ParseCompoundPacket(
-        buffer, static_cast<size_t>(bytes_read), last_by_ssrc, feedback);
+        buffer, static_cast<size_t>(bytes_read), last_by_ssrc, now_mid32, feedback);
     if (parsed) {
       {
         std::lock_guard<std::mutex> slock(stats_mutex_);
@@ -723,16 +840,17 @@ void CastTransport::ReceiveLoop() {
         }
       }
 
-      if (feedback.sender_ssrc != 0) {
-        std::lock_guard<std::mutex> clock(cache_mutex_);
-        uint32_t last_sent = 0;
-        auto lit = last_sent_frame_id_.find(feedback.sender_ssrc);
-        if (lit != last_sent_frame_id_.end()) {
-          last_sent = lit->second;
-        }
-        uint32_t erase_to = SafeCacheEraseLimit(feedback.checkpoint_frame_id, last_sent);
+      auto evict_stream_cache = [&](const CastStreamFeedback& block) {
+        if (block.sender_ssrc == 0) return;
+        auto lit = last_sent_frame_id_.find(block.sender_ssrc);
+        if (lit == last_sent_frame_id_.end()) return;
+        const uint32_t last_sent = lit->second;
+
+        auto sit = packet_cache_.find(block.sender_ssrc);
+        auto rit = last_retransmit_time_.find(block.sender_ssrc);
+
+        const uint32_t erase_to = SafeCacheEraseLimit(block.checkpoint_frame_id, last_sent);
         if (erase_to > 0) {
-          auto sit = packet_cache_.find(feedback.sender_ssrc);
           if (sit != packet_cache_.end()) {
             for (auto it = sit->second.begin(); it != sit->second.end();) {
               if (static_cast<int32_t>(it->first - erase_to) <= 0) {
@@ -742,7 +860,6 @@ void CastTransport::ReceiveLoop() {
               }
             }
           }
-          auto rit = last_retransmit_time_.find(feedback.sender_ssrc);
           if (rit != last_retransmit_time_.end()) {
             for (auto it = rit->second.begin(); it != rit->second.end();) {
               if (static_cast<int32_t>(it->first - erase_to) <= 0) {
@@ -752,6 +869,39 @@ void CastTransport::ReceiveLoop() {
               }
             }
           }
+        }
+
+        // Selectively evict any frames explicitly ACKed via 'CST2' bitvectors,
+        // provided the base checkpoint itself is not bogus (>32 ahead).
+        if (!block.acked_frame_ids.empty() &&
+            static_cast<int32_t>(block.checkpoint_frame_id - last_sent) <= 32) {
+          for (uint32_t acked_fid : block.acked_frame_ids) {
+            if (static_cast<int32_t>(acked_fid - last_sent) > 0) {
+              continue;
+            }
+            if (sit != packet_cache_.end()) {
+              sit->second.erase(acked_fid);
+            }
+            if (rit != last_retransmit_time_.end()) {
+              rit->second.erase(acked_fid);
+            }
+          }
+        }
+      };
+
+      if (!feedback.cast_blocks.empty() || feedback.sender_ssrc != 0) {
+        std::lock_guard<std::mutex> clock(cache_mutex_);
+        if (!feedback.cast_blocks.empty()) {
+          for (const auto& block : feedback.cast_blocks) {
+            evict_stream_cache(block);
+          }
+        } else {
+          CastStreamFeedback fallback_block;
+          fallback_block.sender_ssrc = feedback.sender_ssrc;
+          fallback_block.checkpoint_frame_id = feedback.checkpoint_frame_id;
+          fallback_block.current_playout_delay_ms = feedback.current_playout_delay_ms;
+          fallback_block.has_playout_delay = feedback.has_playout_delay;
+          evict_stream_cache(fallback_block);
         }
       }
 

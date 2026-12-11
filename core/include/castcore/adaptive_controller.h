@@ -44,6 +44,10 @@ class AdaptiveController {
   // set it to.
   void ResetRungForBitrate(uint32_t bitrate_kbps);
 
+  // Optional bitrate-step hysteresis (e.g. for encoders like VAAPI that reopen
+  // the codec on bitrate changes). Disabled (0, 0) by default.
+  void SetBitrateChangeHysteresis(int min_step_percent, int cooldown_ms);
+
   // Dynamic playout delay target
   void SetPlayoutDelayMs(int delay_ms);
   int GetPlayoutDelayMs() const { return current_target_delay_ms_; }
@@ -166,6 +170,9 @@ class AdaptiveController {
   std::chrono::steady_clock::time_point last_eval_time_;
   std::chrono::steady_clock::time_point last_downshift_time_;
   std::chrono::steady_clock::time_point last_floor_warning_time_{};
+  std::chrono::steady_clock::time_point last_bitrate_change_time_{};
+  int min_bitrate_step_percent_ = 0;
+  int bitrate_step_cooldown_ms_ = 0;
 
   // Encode-pressure state. ReportEncodeUtilization and CheckAdaptation both run
   // on the adaptation thread, so this is guarded by state_mutex_ rather than

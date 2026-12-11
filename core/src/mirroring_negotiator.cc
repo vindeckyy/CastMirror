@@ -84,6 +84,7 @@ std::string MirroringNegotiator::CreateOfferJson(int seq_num, const StreamStats&
     audio_stream["channels"] = 2;
     audio_stream["samplingRate"] = 48000;
     audio_stream["targetDelay"] = delay_ms;
+    audio_stream["rtpExtensions"] = nlohmann::json::array({"adaptive_playout_delay"});
     audio_stream["aesKey"] = audio_keys.aes_key_hex;
     audio_stream["aesIvMask"] = audio_keys.aes_iv_mask_hex;
     supported_streams.push_back(audio_stream);
@@ -110,6 +111,7 @@ std::string MirroringNegotiator::CreateOfferJson(int seq_num, const StreamStats&
   // Cast's maxBitRate is in bits per second, the same unit as bitRate above.
   video_stream["maxBitRate"] = video_max_bps;
   video_stream["targetDelay"] = delay_ms;
+  video_stream["rtpExtensions"] = nlohmann::json::array({"adaptive_playout_delay"});
   video_stream["aesKey"] = video_keys.aes_key_hex;
   video_stream["aesIvMask"] = video_keys.aes_iv_mask_hex;
   if (video_codec == VideoCodec::kH264) {
@@ -168,7 +170,9 @@ std::string MirroringNegotiator::CreateStatusJson(int seq_num, const StreamStats
 bool MirroringNegotiator::ParseAnswerJson(const std::string& answer_json,
                                           const StreamEncryptionKeys& video_keys,
                                           const StreamEncryptionKeys& audio_keys,
-                                          NegotiatedSessionParams& out_params) {
+                                          NegotiatedSessionParams& out_params,
+                                          VideoCodec offered_video_codec,
+                                          int offered_target_delay_ms) {
   try {
     nlohmann::json j = nlohmann::json::parse(answer_json);
     if (!j.contains("type") || j["type"] != "ANSWER") {
@@ -251,25 +255,133 @@ bool MirroringNegotiator::ParseAnswerJson(const std::string& answer_json,
     out_params.video_stream.sender_ssrc = 2;
     out_params.receiver_udp_port = static_cast<uint16_t>(udp_port);
 
+    const std::string cast_mode = (ans.contains("castMode") && ans["castMode"].is_string())
+                                      ? ans["castMode"].get<std::string>()
+                                      : std::string{};
+    out_params.cast_mode = cast_mode;
+
+    auto array_has_adaptive_delay = [](const nlohmann::json& arr) -> bool {
+      for (const auto& item : arr) {
+        if (item.is_string() && item.get<std::string>() == "adaptive_playout_delay") {
+          return true;
+        }
+      }
+      return false;
+    };
+    const bool has_rtp_extensions =
+        ans.contains("rtpExtensions") && ans["rtpExtensions"].is_array();
+    bool flat_supports_adaptive = true;
+    bool nested_extensions = false;
+    if (has_rtp_extensions) {
+      const auto& exts = ans["rtpExtensions"];
+      if (!exts.empty() && exts[0].is_array()) {
+        nested_extensions = true;
+      } else {
+        flat_supports_adaptive = array_has_adaptive_delay(exts);
+      }
+    }
+
+    int base_delay_ms = offered_target_delay_ms > 0 ? offered_target_delay_ms : 200;
+    if (ans.contains("targetDelay") && ans["targetDelay"].is_number_integer()) {
+      const int64_t ans_delay = ans["targetDelay"].get<int64_t>();
+      if (ans_delay > 0 && ans_delay <= std::numeric_limits<int>::max()) {
+        base_delay_ms = static_cast<int>(ans_delay);
+      }
+    }
+    int audio_delay_ms = base_delay_ms;
+    int video_delay_ms = base_delay_ms;
+
+    if (ans.contains("constraints") && ans["constraints"].is_object()) {
+      const auto& constraints = ans["constraints"];
+      if (constraints.contains("video") && constraints["video"].is_object()) {
+        const auto& vc = constraints["video"];
+        if (vc.contains("maxDimensions") && vc["maxDimensions"].is_object()) {
+          const auto& dims = vc["maxDimensions"];
+          if (dims.contains("width") && dims["width"].is_number_integer() &&
+              dims.contains("height") && dims["height"].is_number_integer()) {
+            const int64_t w = dims["width"].get<int64_t>();
+            const int64_t h = dims["height"].get<int64_t>();
+            if (w > 0 && w <= 16384 && h > 0 && h <= 16384) {
+              out_params.max_display_resolution = {static_cast<int>(w), static_cast<int>(h)};
+            }
+          }
+        }
+        if (vc.contains("maxBitRate") && vc["maxBitRate"].is_number_integer()) {
+          const int64_t mbr = vc["maxBitRate"].get<int64_t>();
+          if (mbr > 0 && mbr <= std::numeric_limits<int>::max()) {
+            out_params.video_stream.bit_rate = static_cast<int>(mbr);
+          }
+        }
+        if (vc.contains("maxDelay") && vc["maxDelay"].is_number_integer()) {
+          const int64_t md = vc["maxDelay"].get<int64_t>();
+          if (md > 0 && md <= std::numeric_limits<int>::max() &&
+              video_delay_ms > static_cast<int>(md)) {
+            video_delay_ms = static_cast<int>(md);
+          }
+        }
+      }
+      if (constraints.contains("audio") && constraints["audio"].is_object()) {
+        const auto& ac = constraints["audio"];
+        if (ac.contains("maxBitRate") && ac["maxBitRate"].is_number_integer()) {
+          const int64_t mbr = ac["maxBitRate"].get<int64_t>();
+          if (mbr > 0 && mbr <= std::numeric_limits<int>::max()) {
+            out_params.audio_stream.bit_rate = static_cast<int>(mbr);
+          }
+        }
+        if (ac.contains("maxDelay") && ac["maxDelay"].is_number_integer()) {
+          const int64_t md = ac["maxDelay"].get<int64_t>();
+          if (md > 0 && md <= std::numeric_limits<int>::max() &&
+              audio_delay_ms > static_cast<int>(md)) {
+            audio_delay_ms = static_cast<int>(md);
+          }
+        }
+      }
+    }
+
+    std::string default_video_codec = VideoCodecToString(offered_video_codec);
+    if (ans.contains("codecName") && ans["codecName"].is_string() &&
+        !ans["codecName"].get<std::string>().empty()) {
+      default_video_codec = ans["codecName"].get<std::string>();
+    }
+
     for (size_t i = 0; i < send_indexes.size(); ++i) {
       int idx = send_indexes[i];
       uint32_t r_ssrc = ssrcs[i];
+      bool stream_supports_adaptive = flat_supports_adaptive;
+      if (nested_extensions) {
+        const auto& exts = ans["rtpExtensions"];
+        stream_supports_adaptive =
+            (i < exts.size() && exts[i].is_array()) ? array_has_adaptive_delay(exts[i]) : false;
+      }
+      std::string stream_codec_override;
+      if (ans.contains("codecs") && ans["codecs"].is_array() && i < ans["codecs"].size() &&
+          ans["codecs"][i].is_string()) {
+        stream_codec_override = ans["codecs"][i].get<std::string>();
+      }
 
       if (idx == 0 && audio_keys.aes_key_hex.size() == 32) {
         out_params.has_audio = true;
         out_params.audio_stream.stream_index = 0;
-        out_params.audio_stream.codec_name = "opus";
+        out_params.audio_stream.codec_name =
+            stream_codec_override.empty() ? "opus" : stream_codec_override;
         out_params.audio_stream.sender_ssrc = 1;
         out_params.audio_stream.receiver_ssrc = r_ssrc;
         out_params.audio_stream.rtp_payload_type = 127;
+        out_params.audio_stream.target_delay_ms = audio_delay_ms;
+        out_params.audio_stream.supports_adaptive_playout_delay = stream_supports_adaptive;
+        out_params.audio_stream.cast_mode = cast_mode;
         out_params.audio_stream.keys = audio_keys;
       } else {
         out_params.has_video = true;
         out_params.video_stream.stream_index = idx;
-        out_params.video_stream.codec_name = "h264";
+        out_params.video_stream.codec_name =
+            stream_codec_override.empty() ? default_video_codec : stream_codec_override;
         out_params.video_stream.sender_ssrc = 2;
         out_params.video_stream.receiver_ssrc = r_ssrc;
         out_params.video_stream.rtp_payload_type = 96;
+        out_params.video_stream.target_delay_ms = video_delay_ms;
+        out_params.video_stream.supports_adaptive_playout_delay = stream_supports_adaptive;
+        out_params.video_stream.cast_mode = cast_mode;
         out_params.video_stream.keys = video_keys;
       }
     }

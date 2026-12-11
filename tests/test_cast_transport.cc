@@ -1,12 +1,17 @@
 #include <gtest/gtest.h>
 #include "castcore/cast_transport.h"
 #include "castcore/cast_channel.h"
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <thread>
 #include <vector>
 #include <cstring>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <timeapi.h>
@@ -953,6 +958,411 @@ TEST(CastTransportTest, CheckpointNearUint32MaxEvictsCorrectFrames) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   EXPECT_EQ(transport.GetCachedFrameCount(ssrc), 2u);
+
+  transport.Stop();
+  close(recv_fd);
+}
+
+namespace {
+
+struct WireSenderReport {
+  int64_t ntp_unix_us = 0;
+  uint32_t ntp_mid32 = 0;
+  uint32_t rtp_ts = 0;
+  uint32_t packet_count = 0;
+  uint32_t octet_count = 0;
+  bool valid = false;
+};
+
+WireSenderReport ReceiveWireSenderReport(int fd, uint32_t expected_ssrc, int timeout_ms = 500) {
+#if defined(_WIN32)
+  DWORD tv = static_cast<DWORD>(timeout_ms);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+  struct timeval tv{};
+  tv.tv_sec = timeout_ms / 1000;
+  tv.tv_usec = (timeout_ms % 1000) * 1000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+  constexpr uint64_t kNtpUnixEpochOffset = 2208988800ULL;
+  uint8_t buf[512];
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    ssize_t got = recvfrom(fd, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+    if (got != 28 || buf[1] != 200) continue;
+    if (ReadBe32(buf + 4) != expected_ssrc) continue;
+    const uint64_t ntp_sec = ReadBe32(buf + 8);
+    const uint64_t ntp_frac = ReadBe32(buf + 12);
+    WireSenderReport sr;
+    sr.ntp_unix_us = static_cast<int64_t>((ntp_sec - kNtpUnixEpochOffset) * 1000000ULL +
+                                          ((ntp_frac * 1000000ULL) >> 32));
+    sr.ntp_mid32 = (static_cast<uint32_t>(ntp_sec & 0xFFFFu) << 16) |
+                   static_cast<uint32_t>((ntp_frac >> 16) & 0xFFFFu);
+    sr.rtp_ts = ReadBe32(buf + 16);
+    sr.packet_count = ReadBe32(buf + 20);
+    sr.octet_count = ReadBe32(buf + 24);
+    sr.valid = true;
+    return sr;
+  }
+  return {};
+}
+
+RtpPacket MakeTransportPacket(uint8_t pt, uint32_t ssrc, uint32_t frame_id, uint16_t packet_id,
+                              uint16_t max_packet_id, size_t payload_bytes, bool ext = false) {
+  RtpPacket pkt;
+  pkt.frame_id = frame_id;
+  pkt.packet_id = packet_id;
+  pkt.max_packet_id = max_packet_id;
+  const size_t header_bytes = ext ? 23u : 19u;
+  pkt.data.assign(header_bytes + payload_bytes, 0x5A);
+  pkt.data[0] = 0x80;
+  pkt.data[1] = static_cast<uint8_t>(pt | (packet_id == max_packet_id ? 0x80 : 0x00));
+  pkt.data[2] = static_cast<uint8_t>((packet_id >> 8) & 0xFF);
+  pkt.data[3] = static_cast<uint8_t>(packet_id & 0xFF);
+  const uint32_t rtp_ts = frame_id * 1500u;
+  pkt.data[4] = static_cast<uint8_t>((rtp_ts >> 24) & 0xFF);
+  pkt.data[5] = static_cast<uint8_t>((rtp_ts >> 16) & 0xFF);
+  pkt.data[6] = static_cast<uint8_t>((rtp_ts >> 8) & 0xFF);
+  pkt.data[7] = static_cast<uint8_t>(rtp_ts & 0xFF);
+  pkt.data[8] = static_cast<uint8_t>((ssrc >> 24) & 0xFF);
+  pkt.data[9] = static_cast<uint8_t>((ssrc >> 16) & 0xFF);
+  pkt.data[10] = static_cast<uint8_t>((ssrc >> 8) & 0xFF);
+  pkt.data[11] = static_cast<uint8_t>(ssrc & 0xFF);
+  pkt.data[12] = ext ? 0x41 : 0x40;
+  pkt.data[13] = static_cast<uint8_t>(frame_id & 0xFF);
+  pkt.data[14] = static_cast<uint8_t>((packet_id >> 8) & 0xFF);
+  pkt.data[15] = static_cast<uint8_t>(packet_id & 0xFF);
+  pkt.data[16] = static_cast<uint8_t>((max_packet_id >> 8) & 0xFF);
+  pkt.data[17] = static_cast<uint8_t>(max_packet_id & 0xFF);
+  pkt.data[18] = static_cast<uint8_t>(frame_id & 0xFF);
+  return pkt;
+}
+
+}  // namespace
+
+TEST(CastTransportTest, AudioPacketsBypassVideoIdrPacingDelay) {
+  int recv_fd = BindLoopbackReceiver();
+  ASSERT_GE(recv_fd, 0);
+
+  CastTransport transport;
+  ASSERT_TRUE(transport.Start("127.0.0.1", SocketPort(recv_fd)));
+
+  // 200-packet video burst saturates the 10-packet initial pacing allowance and
+  // requires ~38 ms of token refills on the video sender thread.
+  constexpr size_t kVideoPackets = 200;
+  std::vector<RtpPacket> idr_burst;
+  idr_burst.reserve(kVideoPackets);
+  for (uint16_t pid = 0; pid < kVideoPackets; ++pid) {
+    idr_burst.push_back(
+        MakeTransportPacket(96, 2, 1, pid, static_cast<uint16_t>(kVideoPackets - 1), 32));
+  }
+
+  std::chrono::steady_clock::time_point video_end{};
+  std::thread video_thread([&] {
+    EXPECT_TRUE(transport.SendPackets(idr_burst));
+    video_end = std::chrono::steady_clock::now();
+  });
+
+#if defined(_WIN32)
+  DWORD timeout_ms = 500;
+  setsockopt(recv_fd,
+             SOL_SOCKET,
+             SO_RCVTIMEO,
+             reinterpret_cast<const char*>(&timeout_ms),
+             sizeof(timeout_ms));
+#else
+  struct timeval timeout{};
+  timeout.tv_sec = 0;
+  timeout.tv_usec = 500000;
+  setsockopt(recv_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+
+  // Wait until the initial 10-packet token burst has drained and the video
+  // thread is actively pacing inside the sleep loop.
+  size_t video_seen = 0;
+  size_t audio_seen = 0;
+  uint8_t buf[256];
+  while (video_seen < 11) {
+    ssize_t got = recvfrom(recv_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+    ASSERT_GT(got, 0);
+    if (got >= 12 && (buf[1] & 0x7F) == 96) ++video_seen;
+    if (got >= 12 && (buf[1] & 0x7F) == 127) ++audio_seen;
+  }
+
+  const auto audio_start = std::chrono::steady_clock::now();
+  for (uint32_t fid = 0; fid < 3; ++fid) {
+    ASSERT_TRUE(transport.SendPackets({MakeTransportPacket(127, 1, fid, 0, 0, 32)}));
+  }
+  const auto audio_end = std::chrono::steady_clock::now();
+
+  video_thread.join();
+  const double audio_ms =
+      std::chrono::duration<double, std::milli>(audio_end - audio_start).count();
+  EXPECT_LT(audio_ms, 5.0) << "audio frames stalled behind video IDR pacing";
+  EXPECT_LT(audio_end, video_end) << "audio should finish before the 38 ms video burst";
+
+  while (video_seen < kVideoPackets || audio_seen < 3) {
+    ssize_t got = recvfrom(recv_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+    if (got <= 0) break;
+    if (got >= 12 && (buf[1] & 0x7F) == 96) ++video_seen;
+    if (got >= 12 && (buf[1] & 0x7F) == 127) ++audio_seen;
+  }
+  EXPECT_EQ(video_seen, kVideoPackets);
+  EXPECT_EQ(audio_seen, 3u);
+
+  transport.Stop();
+  close(recv_fd);
+}
+
+TEST(CastTransportTest, SenderReportNtpTracksSteadyClockAnchorAcrossSends) {
+  int recv_fd = BindLoopbackReceiver();
+  ASSERT_GE(recv_fd, 0);
+
+  CastTransport transport;
+  struct SrRecord {
+    uint32_t ssrc = 0;
+    int64_t sr_ntp_unix_us = 0;
+    uint32_t sr_rtp = 0;
+    int64_t send_steady_us = 0;
+  };
+  std::vector<SrRecord> records;
+  std::mutex rec_mutex;
+  transport.SetSenderReportCallback([&](uint32_t ssrc,
+                                        int64_t sr_ntp_unix_us,
+                                        uint32_t sr_rtp,
+                                        uint32_t,
+                                        int64_t,
+                                        int64_t send_steady_us) {
+    std::lock_guard<std::mutex> lock(rec_mutex);
+    records.push_back({ssrc, sr_ntp_unix_us, sr_rtp, send_steady_us});
+  });
+
+  ASSERT_TRUE(transport.Start("127.0.0.1", SocketPort(recv_fd)));
+
+  RtpPacket pkt0 = MakeTransportPacket(96, 2, 0, 0, 0, 64);
+  pkt0.capture_time = std::chrono::steady_clock::now() - std::chrono::milliseconds(20);
+  ASSERT_TRUE(transport.SendPackets({pkt0}));
+  const WireSenderReport sr0 = ReceiveWireSenderReport(recv_fd, 2);
+  ASSERT_TRUE(sr0.valid);
+
+  // Exceed kSenderReportIntervalMs (500 ms) so the next frame emits a second SR.
+  std::this_thread::sleep_for(std::chrono::milliseconds(550));
+  RtpPacket pkt1 = MakeTransportPacket(96, 2, 1, 0, 0, 64);
+  pkt1.capture_time = std::chrono::steady_clock::now() - std::chrono::milliseconds(50);
+  ASSERT_TRUE(transport.SendPackets({pkt1}));
+  const WireSenderReport sr1 = ReceiveWireSenderReport(recv_fd, 2);
+  ASSERT_TRUE(sr1.valid);
+
+  std::vector<SrRecord> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(rec_mutex);
+    snapshot = records;
+  }
+  ASSERT_EQ(snapshot.size(), 2u);
+  const int64_t ntp_delta_us = snapshot[1].sr_ntp_unix_us - snapshot[0].sr_ntp_unix_us;
+  const int64_t steady_delta_us = snapshot[1].send_steady_us - snapshot[0].send_steady_us;
+  EXPECT_NEAR(static_cast<double>(ntp_delta_us), static_cast<double>(steady_delta_us), 2.0)
+      << "SR NTP must advance identically with steady_clock elapsed time from NtpAnchor";
+
+  const int64_t wire_delta_us = sr1.ntp_unix_us - sr0.ntp_unix_us;
+  EXPECT_NEAR(static_cast<double>(wire_delta_us - steady_delta_us), 0.0, 2.0);
+  EXPECT_NE(transport.CurrentNtpMid32(), 0u);
+
+  transport.Stop();
+  close(recv_fd);
+}
+
+TEST(CastTransportTest, RetransmitIncrementsSenderReportPacketAndOctetCounts) {
+  int recv_fd = BindLoopbackReceiver();
+  ASSERT_GE(recv_fd, 0);
+
+  CastTransport transport;
+  ASSERT_TRUE(transport.Start("127.0.0.1", SocketPort(recv_fd)));
+
+  // Frame 0: 19-byte base header (EXT=0) + 100 payload octets -> triggers SR 0.
+  RtpPacket pkt0 = MakeTransportPacket(96, 2, 0, 0, 0, 100, /*ext=*/false);
+  pkt0.capture_time = std::chrono::steady_clock::now();
+  ASSERT_TRUE(transport.SendPackets({pkt0}));
+
+  uint8_t buf[512];
+  struct sockaddr_in sender_addr{};
+  socklen_t slen = sizeof(sender_addr);
+  bool have_addr = false;
+  WireSenderReport sr0;
+#if defined(_WIN32)
+  DWORD timeout_ms = 500;
+  setsockopt(recv_fd,
+             SOL_SOCKET,
+             SO_RCVTIMEO,
+             reinterpret_cast<const char*>(&timeout_ms),
+             sizeof(timeout_ms));
+#else
+  struct timeval timeout{};
+  timeout.tv_sec = 0;
+  timeout.tv_usec = 500000;
+  setsockopt(recv_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+  for (int i = 0; i < 8 && !sr0.valid; ++i) {
+    ssize_t got = recvfrom(recv_fd,
+                           reinterpret_cast<char*>(buf),
+                           sizeof(buf),
+                           0,
+                           reinterpret_cast<struct sockaddr*>(&sender_addr),
+                           &slen);
+    ASSERT_GT(got, 0);
+    have_addr = true;
+    if (got == 28 && buf[1] == 200 && ReadBe32(buf + 4) == 2u) {
+      sr0.packet_count = ReadBe32(buf + 20);
+      sr0.octet_count = ReadBe32(buf + 24);
+      sr0.valid = true;
+    }
+  }
+  ASSERT_TRUE(have_addr && sr0.valid);
+  EXPECT_EQ(sr0.packet_count, 1u);
+  EXPECT_EQ(sr0.octet_count, 100u);
+
+  // Trigger a NACK retransmission of Frame 0, Packet 0 (+1 packet, +100 octets).
+  auto nack = BuildDuplicateNackPacket(10002, 2, 0, 0);
+  nack[16] = 0;  // keep frame 0 cached (checkpoint=0 does not erase)
+  nack[17] = 1;  // 1 loss field so frame 0 is retransmitted once
+  ASSERT_EQ(sendto(recv_fd,
+                   reinterpret_cast<const char*>(nack.data()),
+                   nack.size(),
+                   0,
+                   reinterpret_cast<struct sockaddr*>(&sender_addr),
+                   sizeof(sender_addr)),
+            static_cast<ssize_t>(nack.size()));
+  ssize_t rtx_got =
+      recvfrom(recv_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+  ASSERT_EQ(rtx_got, 119);
+
+  // Wait > 500 ms, then send Frame 1 (EXT=1, 23-byte header + 50 payload octets).
+  std::this_thread::sleep_for(std::chrono::milliseconds(550));
+  RtpPacket pkt1 = MakeTransportPacket(96, 2, 1, 0, 0, 50, /*ext=*/true);
+  pkt1.capture_time = std::chrono::steady_clock::now();
+  ASSERT_TRUE(transport.SendPackets({pkt1}));
+
+  const WireSenderReport sr1 = ReceiveWireSenderReport(recv_fd, 2);
+  ASSERT_TRUE(sr1.valid);
+  EXPECT_EQ(sr1.packet_count, 3u);  // Frame 0 + Retransmit Frame 0 + Frame 1
+  EXPECT_EQ(sr1.octet_count, 250u);  // 100 + 100 + 50 payload octets (excluding headers/ext)
+
+  transport.Stop();
+  close(recv_fd);
+}
+
+TEST(CastTransportTest, CompoundMultiCastAndCst2EvictsBothStreamCaches) {
+  int recv_fd = BindLoopbackReceiver();
+  ASSERT_GE(recv_fd, 0);
+
+  CastTransport transport;
+  ASSERT_TRUE(transport.Start("127.0.0.1", SocketPort(recv_fd)));
+
+  for (uint32_t fid = 0; fid < 6; ++fid) {
+    ASSERT_TRUE(transport.SendPackets({MakeTransportPacket(127, 1, fid, 0, 0, 32)}));
+    ASSERT_TRUE(transport.SendPackets({MakeTransportPacket(96, 2, fid, 0, 0, 32)}));
+  }
+  ASSERT_EQ(transport.GetCachedFrameCount(1), 6u);
+  ASSERT_EQ(transport.GetCachedFrameCount(2), 6u);
+
+#if defined(_WIN32)
+  DWORD timeout_ms = 200;
+  setsockopt(recv_fd,
+             SOL_SOCKET,
+             SO_RCVTIMEO,
+             reinterpret_cast<const char*>(&timeout_ms),
+             sizeof(timeout_ms));
+#else
+  struct timeval timeout{};
+  timeout.tv_sec = 0;
+  timeout.tv_usec = 200000;
+  setsockopt(recv_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+
+  uint8_t buf[512];
+  struct sockaddr_in sender_addr{};
+  socklen_t slen = sizeof(sender_addr);
+  ASSERT_GT(recvfrom(recv_fd,
+                     reinterpret_cast<char*>(buf),
+                     sizeof(buf),
+                     0,
+                     reinterpret_cast<struct sockaddr*>(&sender_addr),
+                     &slen),
+            0);
+  while (recvfrom(recv_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr) > 0) {}
+
+  // Compound RTCP datagram:
+  // 1) Audio CAST (ssrc=1, checkpoint=3 -> keeps 4,5)
+  auto compound = BuildCastCheckpointPacket(10001, 1, /*checkpoint_id_8=*/3, 200);
+  // 2) Video CAST + CST2 (ssrc=2, checkpoint=1, bitvector {0x05, 0x00} -> acks
+  //    frames 3 and 5, leaving only frames 2 and 4 in cache).
+  std::vector<uint8_t> video_cst2(28, 0);
+  video_cst2[0] = 0x8F;
+  video_cst2[1] = 206;
+  video_cst2[2] = 0x00;
+  video_cst2[3] = 0x06;  // 7 words -> 28 bytes
+  video_cst2[7] = 2;  // receiver_ssrc = 2
+  video_cst2[11] = 2;  // sender_ssrc = 2
+  video_cst2[12] = 'C';
+  video_cst2[13] = 'A';
+  video_cst2[14] = 'S';
+  video_cst2[15] = 'T';
+  video_cst2[16] = 1;  // checkpoint = 1
+  video_cst2[17] = 0;  // 0 loss fields
+  video_cst2[18] = 0x00;
+  video_cst2[19] = 200;
+  video_cst2[20] = 'C';
+  video_cst2[21] = 'S';
+  video_cst2[22] = 'T';
+  video_cst2[23] = '2';
+  video_cst2[24] = 1;  // feedback_count
+  video_cst2[25] = 2;  // 2 octets
+  video_cst2[26] = 0x05;  // bits 0, 2 -> frames 3 and 5
+  video_cst2[27] = 0x00;
+  compound.insert(compound.end(), video_cst2.begin(), video_cst2.end());
+
+  ASSERT_EQ(sendto(recv_fd,
+                   reinterpret_cast<const char*>(compound.data()),
+                   compound.size(),
+                   0,
+                   reinterpret_cast<struct sockaddr*>(&sender_addr),
+                   sizeof(sender_addr)),
+            static_cast<ssize_t>(compound.size()));
+
+  for (int i = 0;
+       i < 50 && (transport.GetCachedFrameCount(1) != 2u || transport.GetCachedFrameCount(2) != 2u);
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(transport.GetCachedFrameCount(1), 2u);
+  EXPECT_EQ(transport.GetCachedFrameCount(2), 2u);
+
+  // Verify frame 3 (CST2-evicted) is no longer retransmitted, while frame 2 is.
+  auto nack3 = BuildDuplicateNackPacket(10002, 2, 3, 0);
+  nack3[16] = 1;
+  nack3[17] = 1;
+  ASSERT_EQ(sendto(recv_fd,
+                   reinterpret_cast<const char*>(nack3.data()),
+                   nack3.size(),
+                   0,
+                   reinterpret_cast<struct sockaddr*>(&sender_addr),
+                   sizeof(sender_addr)),
+            static_cast<ssize_t>(nack3.size()));
+  EXPECT_LE(recvfrom(recv_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr), 0);
+
+  auto nack2 = BuildDuplicateNackPacket(10002, 2, 2, 0);
+  nack2[16] = 1;
+  nack2[17] = 1;
+  ASSERT_EQ(sendto(recv_fd,
+                   reinterpret_cast<const char*>(nack2.data()),
+                   nack2.size(),
+                   0,
+                   reinterpret_cast<struct sockaddr*>(&sender_addr),
+                   sizeof(sender_addr)),
+            static_cast<ssize_t>(nack2.size()));
+  ssize_t got2 = recvfrom(recv_fd, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
+  ASSERT_GT(got2, 13);
+  EXPECT_EQ(buf[13], 2u);
 
   transport.Stop();
   close(recv_fd);

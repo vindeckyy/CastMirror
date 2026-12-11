@@ -641,6 +641,7 @@ class X11DisplayCapture : public IDisplayCapture {
     }
 
     auto displays = EnumerateRandrDisplays(display_);
+    display_refresh_hz_ = 60;
     if (displays.empty()) {
       XWindowAttributes attrs{};
       XGetWindowAttributes(display_, root_window_, &attrs);
@@ -670,6 +671,7 @@ class X11DisplayCapture : public IDisplayCapture {
       crop_y_ = sel->y;
       crop_w_ = sel->width & ~1;
       crop_h_ = sel->height & ~1;
+      display_refresh_hz_ = sel->refresh_rate > 0 ? sel->refresh_rate : 60;
       {
         std::lock_guard<std::mutex> lock(source_mutex_);
         active_source_ = CaptureSource{
@@ -732,6 +734,7 @@ class X11DisplayCapture : public IDisplayCapture {
     target_window_ = 0;
     window_root_x_ = 0;
     window_root_y_ = 0;
+    display_refresh_hz_ = 60;
     // Hand the process-global handler back to its owner (GDK's error traps in
     // the GUI) now that this connection is gone.
     RestoreX11QuietErrorHandler(error_handler_held_);
@@ -904,6 +907,24 @@ class X11DisplayCapture : public IDisplayCapture {
         window_root_x_ = attrs.x;
         window_root_y_ = attrs.y;
       }
+    }
+    display_refresh_hz_ = 60;
+    {
+      const auto displays = EnumerateRandrDisplays(display_);
+      const int cx = window_root_x_ + crop_w_ / 2;
+      const int cy = window_root_y_ + crop_h_ / 2;
+      const DisplayInfo* matched = nullptr;
+      const DisplayInfo* primary = nullptr;
+      for (const auto& di : displays) {
+        if (di.is_primary) primary = &di;
+        if (cx >= di.x && cx < di.x + di.width && cy >= di.y && cy < di.y + di.height) {
+          matched = &di;
+          break;
+        }
+      }
+      const DisplayInfo* sel = matched ? matched : (primary ? primary : nullptr);
+      if (!sel && !displays.empty()) sel = &displays.front();
+      if (sel && sel->refresh_rate > 0) display_refresh_hz_ = sel->refresh_rate;
     }
 
     // XComposite redirect so occluded windows still capture correctly.
@@ -1242,25 +1263,18 @@ class X11DisplayCapture : public IDisplayCapture {
       if (cb) cb(*frame);
     };
 
-    while (running_.load()) {
-      const auto frame_start = std::chrono::steady_clock::now();
+    const auto half_scanout =
+        std::chrono::microseconds(1000000LL / (2 * std::max(display_refresh_hz_, 1)));
 
-      // Cadence emit: the pacer returns the newest submitted frame or re-sends
-      // the previous one with an advanced timestamp. Re-sends keep the video
-      // RTP timeline moving while the desktop is idle.
-      const auto emit = pacer_.Tick(frame_start);
-      if (emit.emit && emit.frame != nullptr) {
-        const bool want_cursor = show_cursor_;
-        const bool want_hud = ConfigStore::Instance().Get().latency_hud_enabled;
-        if ((want_cursor || want_hud) && !emit.frame->data.empty()) {
-          CapturedVideoFrame overlay = *emit.frame;
-          if (want_cursor) CompositeCursor(overlay);
-          if (want_hud) LatencyHud::Render(overlay);
-          deliver(&overlay);
-        } else {
-          deliver(emit.frame);
-        }
-      }
+    while (running_.load()) {
+      // Wait to the next cadence deadline first, then acquire and emit
+      // immediately so captured pixels are never held for a full frame interval.
+      const auto wait_now = std::chrono::steady_clock::now();
+      auto wake = pacer_.NextTick();
+      const auto poll_cap = wait_now + std::chrono::milliseconds(100);
+      if (wake > poll_cap) wake = poll_cap;
+      if (wake > wait_now) SleepUntilDeadline(wake);
+      if (!running_.load()) break;
 
       // Poll X events once per tick for both window lifecycle and XDamage.
       bool window_alive = true;
@@ -1272,7 +1286,7 @@ class X11DisplayCapture : public IDisplayCapture {
         vf.width = crop_w_;
         vf.height = crop_h_;
         vf.stride = crop_w_ * 4;
-        vf.timestamp = frame_start;
+        vf.timestamp = std::chrono::steady_clock::now();
         vf.source_lost = true;
         deliver(&vf);
         running_ = false;
@@ -1285,7 +1299,7 @@ class X11DisplayCapture : public IDisplayCapture {
       // In window mode, the selected window may be static (not actively redrawn),
       // so damage may never fire. We must always capture to ensure frames are
       // delivered — the user explicitly chose this window to share.
-      if (xdamage_ok_ && target_window_ == 0 && !has_damage) {
+      if (xdamage_ok_ && target_window_ == 0 && !has_damage && pacer_.HasFrame()) {
         undamaged_frames_++;
         if (undamaged_frames_ >= kDamageSkipThreshold) {
           capture_skipped_.fetch_add(1, std::memory_order_relaxed);
@@ -1332,10 +1346,9 @@ class X11DisplayCapture : public IDisplayCapture {
           vf.width = crop_w_;
           vf.height = crop_h_;
           vf.stride = image->bytes_per_line;
-          // The content instant is the middle of the X read, not the loop wake
-          // or the end of the copy. Audio carries the sink's render instant;
-          // both must be the same kind of time for the receiver to align them.
-          vf.timestamp = read_start + (read_end - read_start) / 2;
+          // Estimate physical scanout instant as readback midpoint minus half
+          // the display refresh period so X11 tracks the true display timeline.
+          vf.timestamp = read_start + (read_end - read_start) / 2 - half_scanout;
           const size_t needed = static_cast<size_t>(image->bytes_per_line) * crop_h_;
           if (vf.data.size() != needed) vf.data.resize(needed);
           std::memcpy(vf.data.data(), image->data, needed);
@@ -1346,16 +1359,21 @@ class X11DisplayCapture : public IDisplayCapture {
         }
       }
 
-      // Absolute-deadline sleep to the next cadence tick. Sleep-for with the
-      // millisecond-truncated slice woke early, and the loop then spun on
-      // yield() through the sub-millisecond remainder of every 16.7 ms period.
-      // sleep_until does not accumulate deadline error and leaves no busy tail,
-      // so the tick keeps its phase under load without burning a core.
-      const auto wait_now = std::chrono::steady_clock::now();
-      auto wake = pacer_.NextTick();
-      const auto poll_cap = wait_now + std::chrono::milliseconds(100);
-      if (wake > poll_cap) wake = poll_cap;
-      if (wake > wait_now) SleepUntilDeadline(wake);
+      // Emit right after capture (or re-send when skipped / sub-interval),
+      // keeping cursor and LatencyHud aligned with vf.timestamp.
+      const auto emit = pacer_.Tick(std::chrono::steady_clock::now());
+      if (emit.emit && emit.frame != nullptr) {
+        const bool want_cursor = show_cursor_;
+        const bool want_hud = ConfigStore::Instance().Get().latency_hud_enabled;
+        if ((want_cursor || want_hud) && !emit.frame->data.empty()) {
+          CapturedVideoFrame overlay = *emit.frame;
+          if (want_cursor) CompositeCursor(overlay);
+          if (want_hud) LatencyHud::Render(overlay);
+          deliver(&overlay);
+        } else {
+          deliver(emit.frame);
+        }
+      }
     }
   }
 
@@ -1375,6 +1393,7 @@ class X11DisplayCapture : public IDisplayCapture {
   int crop_y_ = 0;
   int crop_w_ = 0;
   int crop_h_ = 0;
+  int display_refresh_hz_ = 60;
   XShmSegmentInfo shm_info_{};
   XImage* shm_image_ = nullptr;
   bool shm_ok_ = false;

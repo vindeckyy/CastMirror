@@ -137,3 +137,68 @@ TEST(AudioRateTrackerTest, HighCallRateStillFillsTheWindow) {
   ASSERT_TRUE(tracker.EstimatePpm(base + ms(12000), kNominalUnitsPerSecond, &ppm));
   EXPECT_NEAR(ppm, 100.0, 10.0);
 }
+
+TEST(AudioRateTrackerTest, TwentyMsJitterAtThreeSecondSpanIsUnbiased) {
+  AudioRateTracker tracker;
+  const Clock::time_point base = T0();
+  constexpr double kTruePpm = 100.0;
+  const double rate = kNominalUnitsPerSecond * (1.0 + kTruePpm * 1e-6);
+
+  // Symmetric 4-phase +-20 ms callback jitter pattern (zero linear trend
+  // correlation over full 4-sample periods) across a 3.1 s window at 10 Hz.
+  constexpr int64_t kJitterUs[4] = {20000, -20000, -20000, 20000};
+  int64_t last_t_us = 0;
+  for (int i = 0; i < 32; ++i) {
+    last_t_us = static_cast<int64_t>(i) * 100000 + kJitterUs[i % 4];
+    const int64_t units = static_cast<int64_t>(std::llround(i * 0.1 * rate));
+    tracker.AddSample(base + us(last_t_us), units);
+  }
+  ASSERT_EQ(tracker.SampleCount(), 32u);
+
+  double ppm = 0.0;
+  ASSERT_TRUE(tracker.EstimatePpm(base + us(last_t_us), kNominalUnitsPerSecond, &ppm));
+  EXPECT_NEAR(ppm, kTruePpm, 5.0);
+}
+
+TEST(AudioRateTrackerTest, LargePipeWireQuantumDoesNotWipeHistory) {
+  AudioRateTracker tracker;
+  const Clock::time_point base = T0();
+  constexpr int64_t kQuantumSamples = 8192;
+  constexpr int64_t kQuantumBytes = kQuantumSamples * 4;  // 48 kHz stereo S16
+  constexpr double kTruePpm = 120.0;
+  const double quantum_us =
+      (static_cast<double>(kQuantumSamples) * 1e6) / (48000.0 * (1.0 + kTruePpm * 1e-6));
+
+  int64_t last_t_us = 0;
+  for (int i = 0; i < 36; ++i) {
+    last_t_us = std::llround(static_cast<double>(i) * quantum_us);
+    tracker.AddSample(base + us(last_t_us), static_cast<int64_t>(i + 1) * kQuantumBytes);
+  }
+  EXPECT_EQ(tracker.SampleCount(), 36u);
+
+  double ppm = 0.0;
+  ASSERT_TRUE(tracker.EstimatePpm(base + us(last_t_us), kNominalUnitsPerSecond, &ppm));
+  EXPECT_NEAR(ppm, kTruePpm, 5.0);
+}
+
+TEST(AudioRateTrackerTest, SubThresholdXrunTrimmedCleanly) {
+  AudioRateTracker tracker;
+  const Clock::time_point base = T0();
+  constexpr double kTruePpm = 100.0;
+
+  // 4 s clean pre-xrun stream, followed by a 100 ms xrun stall (150 ms delta
+  // between samples, which is < 250 ms kMaxSampleGapNs).
+  const int64_t units_before = Feed(&tracker, base, kTruePpm, 4, 0);
+  const auto after_xrun = base + ms(4150);
+
+  // 2 s post-xrun tail is < 3 s kMinSpanNs: must reject rather than poison.
+  const int64_t units_mid = Feed(&tracker, after_xrun, kTruePpm, 2, units_before);
+  double ppm = 0.0;
+  EXPECT_FALSE(tracker.EstimatePpm(after_xrun + ms(2000), kNominalUnitsPerSecond, &ppm));
+
+  // Extending the post-xrun tail to 5 s allows clean recovery without pre-xrun
+  // bias.
+  Feed(&tracker, after_xrun + ms(2000), kTruePpm, 3, units_mid);
+  ASSERT_TRUE(tracker.EstimatePpm(after_xrun + ms(5000), kNominalUnitsPerSecond, &ppm));
+  EXPECT_NEAR(ppm, kTruePpm, 10.0);
+}

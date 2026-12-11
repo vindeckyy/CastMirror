@@ -29,6 +29,9 @@ class CastTransport {
  public:
   using PliCallback = std::function<void()>;
   using FeedbackCallback = std::function<void(const RtcpFeedback& feedback)>;
+  using SenderReportCallback =
+      std::function<void(uint32_t ssrc, int64_t sr_ntp_unix_us, uint32_t sr_rtp, uint32_t frame_rtp,
+                         int64_t frame_capture_us, int64_t send_steady_us)>;
 
   CastTransport();
   ~CastTransport();
@@ -41,9 +44,11 @@ class CastTransport {
 
   void SetPliCallback(PliCallback callback);
   void SetFeedbackCallback(FeedbackCallback callback);
+  void SetSenderReportCallback(SenderReportCallback callback);
 
   StreamStats GetStats() const;
   size_t GetCachedFrameCount(uint32_t ssrc) const;
+  uint32_t CurrentNtpMid32() const;
 
   // Returns the highest frame id that is safe to drop from the retransmit cache.
   // 0 means "do not erase" (bogus wrap / checkpoint too far ahead).
@@ -52,6 +57,7 @@ class CastTransport {
   // Phase 2 network hardening constants
   static constexpr int kPacingMaxBurst = 10;
   static constexpr int kPacingIntervalMs = 2;
+  static constexpr int kSenderReportIntervalMs = 500;
   static constexpr double kRttEwmaAlpha = 0.2;  // EWMA: rtt = 0.8*old + 0.2*sample
   static constexpr double kRttEwmaKeep = 0.8;
   static constexpr int kRetransmitSuppressMs = 80;
@@ -60,12 +66,31 @@ class CastTransport {
   static constexpr int kPliKeyframeSuppressMs = 100;
 
  private:
+  struct NtpAnchor {
+    std::chrono::steady_clock::time_point steady_origin{};
+    int64_t wall_origin_us = 0;  // microseconds since Unix epoch (system_clock)
+    bool valid = false;
+  };
+
+  struct SentSenderReportInfo {
+    bool sent = false;
+    uint32_t ssrc = 0;
+    int64_t sr_ntp_unix_us = 0;
+    uint32_t sr_rtp = 0;
+    uint32_t frame_rtp = 0;
+    int64_t frame_capture_us = 0;
+    int64_t send_steady_us = 0;
+  };
+
   struct SenderReportState {
     uint32_t last_rtp_timestamp = 0;
     uint32_t packets = 0;
     uint32_t octets = 0;
     std::chrono::steady_clock::time_point last_sr{};
   };
+
+  static NtpAnchor SampleNtpAnchor();
+  int64_t NtpUnixUsAtLocked(std::chrono::steady_clock::time_point now) const;
 
   void ReceiveLoop();
   void RetransmitPacket(uint32_t ssrc, uint32_t frame_id, uint16_t packet_id);
@@ -78,9 +103,10 @@ class CastTransport {
   // rtp_timestamp and capture_time describe the frame just sent; the report
   // itself carries the send instant and that frame's RTP timestamp advanced to
   // it at rtp_timebase Hz.
-  void MaybeSendSenderReport(uint32_t ssrc, uint32_t rtp_timestamp,
-                             std::chrono::steady_clock::time_point capture_time, int rtp_timebase,
-                             uint32_t packets_just_sent, uint32_t octets_just_sent);
+  SentSenderReportInfo MaybeSendSenderReport(uint32_t ssrc, uint32_t rtp_timestamp,
+                                             std::chrono::steady_clock::time_point capture_time,
+                                             int rtp_timebase, uint32_t packets_just_sent,
+                                             uint32_t octets_just_sent);
   bool SendDatagram(const uint8_t* data, size_t length);
   void UpdateEwmaRtt(double sample_ms);
   bool ConsumePacingTokens(size_t packet_count);
@@ -111,6 +137,11 @@ class CastTransport {
 
   PliCallback pli_callback_;
   FeedbackCallback feedback_callback_;
+  SenderReportCallback sr_callback_;
+  NtpAnchor ntp_anchor_;
+#if defined(_WIN32)
+  bool timer_period_active_ = false;
+#endif
 
   // Phase 2: pacing token bucket (maxBurst 10 per 2ms) + EWMA RTT
   double pacing_tokens_ = static_cast<double>(kPacingMaxBurst);

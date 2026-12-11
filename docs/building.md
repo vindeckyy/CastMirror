@@ -195,4 +195,4 @@ Cast control uses **TCP 8009** (TLS) to the device, and mDNS discovery uses **UD
 
 ## Audio
 
-On Windows, capture uses WASAPI loopback (system-wide or filtered to a single executable via `audio_process_name`). On Linux, capture uses the PulseAudio/PipeWire **default sink monitor**; while mirroring with audio on, the default sink is muted so host speakers do not play the same stream, and the previous mute state is restored on Stop.
+On Windows, capture uses WASAPI loopback (system-wide or filtered to a single executable via `audio_process_name`). On Linux, capture uses the PulseAudio/PipeWire **default sink monitor**. That tap sits *after* the sink volume, so the app never touches the sink: zeroing or muting it would silence the captured stream as well and the TV would receive pure silence. Host speakers therefore keep playing during a cast.

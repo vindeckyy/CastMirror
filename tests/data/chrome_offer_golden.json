@@ -17,6 +17,9 @@
         "channels": 2,
         "samplingRate": 48000,
         "targetDelay": 400,
+        "rtpExtensions": [
+          "adaptive_playout_delay"
+        ],
         "aesKey": "0123456789abcdef0123456789abcdef",
         "aesIvMask": "fedcba9876543210fedcba9876543210"
       },
@@ -32,6 +35,9 @@
         "maxFrameRate": "60/1",
         "maxBitRate": 6000000,
         "targetDelay": 400,
+        "rtpExtensions": [
+          "adaptive_playout_delay"
+        ],
         "profile": "high",
         "level": "4.2",
         "aesKey": "0123456789abcdef0123456789abcdef",

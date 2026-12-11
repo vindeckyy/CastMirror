@@ -1,4 +1,5 @@
 #include "castcore/latency_hud.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -166,9 +167,20 @@ void LatencyHud::Render(CapturedVideoFrame& frame) {
   }
 
   uint64_t fid = ++s_frame_counter;
-  auto now = std::chrono::steady_clock::now();
-  auto elapsed_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - s_origin_time).count();
+  const auto now = std::chrono::steady_clock::now();
+  // Prefer the frame's own capture timestamp when it lies on the process
+  // steady_clock timeline so the stopwatch aligns with the physical capture
+  // instant rather than post-copy wall time. Unset or test-epoch timestamps
+  // fall back to wall time.
+  auto sample_time = now;
+  if (frame.timestamp != std::chrono::steady_clock::time_point{} &&
+      frame.timestamp >= s_origin_time - std::chrono::seconds(5) &&
+      frame.timestamp <= now + std::chrono::seconds(5)) {
+    sample_time = frame.timestamp > s_origin_time ? frame.timestamp : s_origin_time;
+  }
+  const int64_t elapsed_ms = std::max<int64_t>(
+      0,
+      std::chrono::duration_cast<std::chrono::milliseconds>(sample_time - s_origin_time).count());
 
   uint64_t secs = elapsed_ms / 1000;
   uint64_t ms = elapsed_ms % 1000;

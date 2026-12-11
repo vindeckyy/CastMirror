@@ -2,6 +2,10 @@
 // when PulseAudio/WASAPI is unavailable — and for JoinOrDetach, the helper that
 // stops capture threads without Stop() deadlocking on its own worker.
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+
 #include <gtest/gtest.h>
 #include "castcore/audio_capture.h"
 #include "castcore/thread_util.h"
@@ -326,6 +330,93 @@ TEST(AudioCaptureTest, SyntheticClampsTinySampleRateSafely) {
   EXPECT_GE(frames.front().sample_rate, 100);
   EXPECT_GE(frames.front().samples_per_channel, 1);
 }
+
+TEST(AudioCaptureTest, SetAudioSyncOffsetAndSinkCompensationAreSafeAcrossBackends) {
+  std::unique_ptr<IAudioCapture> captures[] = {AudioCaptureFactory::CreateSynthetic(),
+                                               AudioCaptureFactory::Create()};
+  for (const auto& capture : captures) {
+    ASSERT_NE(capture, nullptr);
+    capture->SetAudioSyncOffsetMs(-1000);
+    capture->SetAudioSyncOffsetMs(1000);
+    capture->SetAudioSyncOffsetMs(25);
+    capture->SetCompensateHostSinkLatency(true);
+    capture->SetCompensateHostSinkLatency(false);
+  }
+
+  auto synth = AudioCaptureFactory::CreateSynthetic();
+  ASSERT_NE(synth, nullptr);
+  synth->SetAudioSyncOffsetMs(120);
+  synth->SetCompensateHostSinkLatency(true);
+  FrameCollector collector;
+  synth->SetAudioCallback([&](const CapturedAudioFrame& f) { collector(f); });
+  ASSERT_TRUE(synth->Start(48000, 2));
+  ASSERT_TRUE(collector.WaitFor(3, std::chrono::seconds(5)));
+  synth->Stop();
+  EXPECT_GE(collector.Snapshot().size(), 3u);
+}
+
+TEST(ResamplerTest, FortyFourOneAt448SamplesAnd512SamplePeriodsKeepExactPhase) {
+  struct Case {
+    int src_rate;
+    int out_rate;
+    int frames_per_packet;
+  };
+  const Case cases[] = {{44100, 48000, 448}, {48000, 48000, 512}};
+  constexpr int kPackets = 1000;
+
+  for (const Case& c : cases) {
+    ResamplerCarry carry;
+    std::vector<int16_t> out;
+    out.reserve(static_cast<size_t>(kPackets) * 600 * 2);
+    const double step = static_cast<double>(c.src_rate) / c.out_rate;
+    auto sample_at = [](int i, float& l, float& r) {
+      l = static_cast<float>((i % 100) - 50) / 100.0f;
+      r = -l;
+    };
+
+    long produced = 0;
+    for (int p = 0; p < kPackets; ++p) {
+      produced +=
+          ResamplePacket(c.src_rate, c.out_rate, c.frames_per_packet, carry, sample_at, out);
+      EXPECT_GE(carry.pos, -1.0);
+      EXPECT_LT(carry.pos, step);
+      EXPECT_TRUE(carry.have_tail);
+    }
+
+    const double ideal =
+        static_cast<double>(kPackets) * c.frames_per_packet * c.out_rate / c.src_rate;
+    EXPECT_LE(std::abs(static_cast<double>(produced) - ideal), 2.0)
+        << "phase drift for " << c.src_rate << " Hz / " << c.frames_per_packet << " frames";
+  }
+}
+
+#if defined(_WIN32)
+TEST(AudioCaptureTest, WasapiSyncOffsetAndSinkCompensationPreserveMonotonicTimestamps) {
+  auto capture = AudioCaptureFactory::Create();
+  ASSERT_NE(capture, nullptr);
+  capture->SetAudioSyncOffsetMs(40);
+  capture->SetCompensateHostSinkLatency(true);
+
+  std::atomic<int> frames{0};
+  std::atomic<int> backwards{0};
+  std::atomic<int64_t> last_us{0};
+  capture->SetAudioCallback([&](const CapturedAudioFrame& f) {
+    const int64_t ts_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(f.timestamp.time_since_epoch())
+            .count();
+    const int64_t prev = last_us.exchange(ts_us);
+    if (prev != 0 && ts_us <= prev) {
+      backwards.fetch_add(1);
+    }
+    ++frames;
+  });
+  if (!capture->Start(48000, 2)) GTEST_SKIP() << "no loopback endpoint on this machine";
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  capture->Stop();
+  EXPECT_GT(frames.load(), 10);
+  EXPECT_EQ(backwards.load(), 0);
+}
+#endif
 #if !defined(_WIN32)
 // Smoke test for the real PulseAudio backend: it must deliver 10 ms stereo
 // frames with a strictly advancing timeline, and stop cleanly. A machine with

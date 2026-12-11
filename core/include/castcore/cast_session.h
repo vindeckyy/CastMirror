@@ -91,9 +91,12 @@ class CastSession {
   // Accumulates the difference between the most recent audio and video
   // *capture* timestamps so A/V sync can be observed in the session log.
   void SampleAvCaptureOffset();
+  void ResetAvSyncState();
+  void EmitTransitionTrace(const char* stream, int64_t capture_steady_us);
 
   std::shared_ptr<CastChannel> Channel() const;
   std::shared_ptr<IDisplayCapture> DisplayCapture() const;
+  std::shared_ptr<IAudioCapture> AudioCapture() const;
 
   DeviceLookupCallback device_lookup_;
   std::atomic<bool> media_stopped_for_reconnect_{false};
@@ -114,7 +117,7 @@ class CastSession {
   // even if StopMediaPipeline() resets the members meanwhile.
   std::shared_ptr<CastTransport> transport_;
   std::shared_ptr<IDisplayCapture> display_capture_;
-  std::unique_ptr<IAudioCapture> audio_capture_;
+  std::shared_ptr<IAudioCapture> audio_capture_;
   std::unique_ptr<IVideoEncoder> video_encoder_;
   std::unique_ptr<IAudioEncoder> audio_encoder_;
   std::shared_ptr<FrameCrypto> video_crypto_;
@@ -122,9 +125,10 @@ class CastSession {
   std::shared_ptr<RtpPacketizer> video_packetizer_;
   std::shared_ptr<RtpPacketizer> audio_packetizer_;
   mutable std::mutex pipeline_ptr_mutex_;
-  // Serialises the audio encoder and packetizer: the capture thread and the
-  // adaptation thread (silence keepalive) both feed them, and the UI retunes
-  // the bitrate.
+  // Serialises audio_capture_->Start()/Stop() without holding audio_mutex_.
+  std::mutex audio_capture_mutex_;
+  // Serialises the audio encoder, crypto, and packetizer: the capture thread,
+  // adaptation silence keepalive, and live bitrate setter share them.
   std::mutex audio_mutex_;
   std::shared_ptr<CastTransport> Transport() const;
   AdaptiveController adaptive_controller_;
@@ -138,6 +142,8 @@ class CastSession {
   std::string app_session_id_;
   std::string app_transport_id_;
   int offer_seq_num_ = 1001;
+  VideoCodec offered_video_codec_ = VideoCodec::kH264;
+  int offered_target_delay_ms_ = 200;
 
   std::atomic<bool> is_streaming_{false};
   std::atomic<bool> stop_requested_{false};
@@ -195,9 +201,10 @@ class CastSession {
   std::atomic<int64_t> last_audio_send_ms_{0};
   std::atomic<int64_t> last_video_capture_us_{0};
   std::atomic<int64_t> last_audio_capture_us_{0};
-  // Capture instant of the most recently emitted audio frame, in steady us.
-  // 0 until the first frame is sent.
+  // Capture instant of the most recently emitted audio frame (pre-lookahead
+  // acoustic frame timeline), in steady us. 0 until the first frame is sent.
   std::atomic<int64_t> last_audio_emit_us_{0};
+  std::atomic<int64_t> recent_audio_lag_us_{0};
   std::atomic<int64_t> av_offset_sum_us_{0};
   std::atomic<int64_t> av_offset_count_{0};
   // Offset from the previous reporting window, used to log drift. A constant
@@ -207,6 +214,51 @@ class CastSession {
   std::atomic<bool> av_offset_have_prev_{false};
   // Playout delay latched once per adaptation tick and used by both streams.
   std::atomic<int> playout_delay_ms_{0};
+  std::atomic<bool> video_supports_adaptive_delay_{true};
+  std::atomic<bool> audio_supports_adaptive_delay_{true};
+  int last_sent_video_delay_ms_ = -1;
+  int last_sent_audio_delay_ms_ = -1;
+  int video_delay_resync_frames_ = 0;
+  int audio_delay_resync_frames_ = 0;
+  std::chrono::steady_clock::time_point video_delay_resync_until_{};
+  std::chrono::steady_clock::time_point audio_delay_resync_until_{};
+  int audio_delay_heartbeat_counter_ = 0;
+  int delay_mismatch_count_ = 0;
+  std::chrono::steady_clock::time_point delay_mismatch_start_{};
+  std::chrono::steady_clock::time_point last_delay_mismatch_log_{};
+
+  uint32_t last_audio_rtp_ts_ = 0;
+  bool have_last_audio_rtp_ts_ = false;
+  std::atomic<int64_t> audio_rtp_step_error_ticks_{0};
+
+  struct SrOriginTracker {
+    bool initialized = false;
+    uint32_t first_sr_rtp = 0;
+    uint32_t prev_sr_rtp = 0;
+    int64_t accum_rtp_ticks = 0;
+    int64_t last_implied_origin_ntp_us = 0;
+  };
+  std::mutex av_telemetry_mutex_;
+  SrOriginTracker video_sr_origin_;
+  SrOriginTracker audio_sr_origin_;
+  uint32_t last_video_trace_frame_id_ = 0;
+  int64_t last_video_raw_source_us_ = 0;
+  int64_t last_video_enc_in_us_ = 0;
+  uint32_t last_audio_trace_frame_id_ = 0;
+  int64_t last_audio_raw_source_us_ = 0;
+  int64_t last_audio_enc_in_us_ = 0;
+  std::atomic<int64_t> last_sr_origin_skew_us_{0};
+  std::atomic<bool> have_sr_origin_skew_{false};
+  std::atomic<int32_t> av_sync_offset_ms_{0};
+  std::atomic<int32_t> av_sync_drift_us_per_s_{0};
+  std::chrono::steady_clock::time_point last_av_window_log_{};
+  std::chrono::steady_clock::time_point prev_av_window_time_{};
+  int64_t prev_sr_window_skew_us_ = 0;
+  bool have_prev_sr_window_skew_ = false;
+  int64_t prev_capture_window_offset_us_ = 0;
+  bool have_prev_capture_window_offset_ = false;
+  int64_t session_log_offset_sum_us_ = 0;
+  int64_t session_log_offset_count_ = 0;
   std::atomic<bool> fail_requested_{false};
   std::atomic<bool> fatal_fail_{false};
   std::atomic<bool> is_frozen_{false};

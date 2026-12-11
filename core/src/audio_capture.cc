@@ -1,4 +1,5 @@
 #include "castcore/audio_capture.h"
+#include "castcore/config.h"
 #include "castcore/logger.h"
 #include "castcore/thread_util.h"
 #include "castcore/media_timeline.h"
@@ -14,6 +15,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <algorithm>
@@ -120,7 +122,7 @@ namespace {
 
 constexpr int64_t kFrameDurationUs = 10000;
 constexpr int64_t kMaxCatchUpFrames = 5;
-constexpr int64_t kMaxPendingFrames = 12;
+constexpr int64_t kMaxPendingFrames = 24;
 // The sink's playout latency is part of the content instant: a Bluetooth or
 // network sink can report several hundred milliseconds. The old 250 ms bound
 // rejected those projections and stamped the audio at the end of the sink
@@ -134,64 +136,16 @@ constexpr int64_t kReanchorThresholdFrames =
     kMaxAnchorAgeMs / (kFrameDurationUs / 1000) + kMaxCatchUpFrames + 1;
 constexpr int64_t kRateTuneIntervalUs = 1000000;
 constexpr int64_t kRateLogIntervalUs = 10000000;
+constexpr int64_t kSinkLatencyQueryIntervalUs = 2000000;
+constexpr int64_t kPhaseReanchorThresholdUs = 50000;
 constexpr double kMaxTrackedPpm = 2000.0;
+constexpr double kMaxPhasePpm = 200.0;
+constexpr double kPhaseEmaAlpha = 0.05;
+constexpr double kPhaseDeadbandUs = 1000.0;
+constexpr double kPhaseTimeConstantSec = 25.0;
+constexpr double kLatencyEmaAlpha = 0.1;
+constexpr double kLatencyJumpResetUs = 100000.0;
 constexpr auto kAnchorLogInterval = std::chrono::seconds(2);
-
-struct PulseSession {
-  pa_mainloop* ml = nullptr;
-  pa_context* ctx = nullptr;
-  int phase = 0;  // 0 connecting, 1 ready, -1 fail
-
-  bool Connect(const char* app_name) {
-    ml = pa_mainloop_new();
-    if (!ml) return false;
-    ctx = pa_context_new(pa_mainloop_get_api(ml), app_name);
-    if (!ctx) return false;
-    pa_context_set_state_callback(
-        ctx,
-        [](pa_context* c, void* userdata) {
-          auto* s = static_cast<PulseSession*>(userdata);
-          switch (pa_context_get_state(c)) {
-            case PA_CONTEXT_READY: s->phase = 1; break;
-            case PA_CONTEXT_FAILED:
-            case PA_CONTEXT_TERMINATED: s->phase = -1; break;
-            default: break;
-          }
-        },
-        this);
-    if (pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
-      phase = -1;
-      return false;
-    }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (phase == 0 && std::chrono::steady_clock::now() < deadline) {
-      if (pa_mainloop_prepare(ml, 50000) < 0 || pa_mainloop_poll(ml) < 0 ||
-          pa_mainloop_dispatch(ml) < 0) {
-        phase = -1;
-        break;
-      }
-    }
-    return phase == 1;
-  }
-
-  void Wait(int* done) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (*done == 0 && phase == 1 && std::chrono::steady_clock::now() < deadline) {
-      if (pa_mainloop_prepare(ml, 50000) < 0 || pa_mainloop_poll(ml) < 0 ||
-          pa_mainloop_dispatch(ml) < 0) {
-        break;
-      }
-    }
-  }
-
-  ~PulseSession() {
-    if (ctx) {
-      pa_context_disconnect(ctx);
-      pa_context_unref(ctx);
-    }
-    if (ml) pa_mainloop_free(ml);
-  }
-};
 
 // Reads the server's default sink name over an already-connected context.
 // Returns false when the server cannot be asked or has no default sink, which
@@ -224,88 +178,38 @@ bool PulseDefaultSinkName(pa_context* ctx, pa_mainloop* ml, std::string* out) {
   return true;
 }
 
-bool PulseGetSinkPlayback(const std::string& sink, int* mute_out, pa_cvolume* volume_out) {
-  if (sink.empty() || !mute_out || !volume_out) return false;
-  PulseSession s;
-  if (!s.Connect("CastMirror-sink-get")) return false;
+bool PulseQuerySinkLatency(pa_context* ctx, pa_mainloop* ml, const std::string& sink_name,
+                           int64_t* latency_us_out) {
+  if (!ctx || !ml || sink_name.empty() || !latency_us_out) return false;
   struct Probe {
-    int mute = 0;
-    pa_cvolume volume{};
+    int64_t latency_us = 0;
     int done = 0;
     bool ok = false;
   } probe;
   pa_operation* op = pa_context_get_sink_info_by_name(
-      s.ctx,
-      sink.c_str(),
+      ctx,
+      sink_name.c_str(),
       [](pa_context*, const pa_sink_info* info, int eol, void* userdata) {
         auto* p = static_cast<Probe*>(userdata);
-        if (eol || !info) {
+        if (eol != 0) {
           p->done = 1;
           return;
         }
-        p->mute = info->mute;
-        p->volume = info->volume;
-        p->ok = true;
+        if (info) {
+          p->latency_us = static_cast<int64_t>(info->latency);
+          p->ok = true;
+        }
       },
       &probe);
-  if (op) {
-    s.Wait(&probe.done);
-    pa_operation_unref(op);
+  if (!op) return false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (probe.done == 0 && std::chrono::steady_clock::now() < deadline) {
+    if (pa_mainloop_iterate(ml, 1, nullptr) < 0) break;
   }
+  pa_operation_unref(op);
   if (!probe.ok) return false;
-  *mute_out = probe.mute;
-  *volume_out = probe.volume;
+  *latency_us_out = probe.latency_us;
   return true;
-}
-
-bool PulseSetSinkVolume(const std::string& sink, const pa_cvolume& volume) {
-  if (sink.empty()) return false;
-  PulseSession s;
-  if (!s.Connect("CastMirror-vol-set")) return false;
-  struct Result {
-    int done = 0;
-    int success = 0;
-  } result;
-  pa_operation* op = pa_context_set_sink_volume_by_name(
-      s.ctx,
-      sink.c_str(),
-      &volume,
-      [](pa_context*, int success, void* userdata) {
-        auto* r = static_cast<Result*>(userdata);
-        r->success = success;
-        r->done = 1;
-      },
-      &result);
-  if (op) {
-    s.Wait(&result.done);
-    pa_operation_unref(op);
-  }
-  return result.done == 1 && result.success != 0;
-}
-
-bool PulseSetSinkMute(const std::string& sink, int mute) {
-  if (sink.empty()) return false;
-  PulseSession s;
-  if (!s.Connect("CastMirror-mute-set")) return false;
-  struct Result {
-    int done = 0;
-    int success = 0;
-  } result;
-  pa_operation* op = pa_context_set_sink_mute_by_name(
-      s.ctx,
-      sink.c_str(),
-      mute,
-      [](pa_context*, int success, void* userdata) {
-        auto* r = static_cast<Result*>(userdata);
-        r->success = success;
-        r->done = 1;
-      },
-      &result);
-  if (op) {
-    s.Wait(&result.done);
-    pa_operation_unref(op);
-  }
-  return result.done == 1 && result.success != 0;
 }
 
 }  // namespace
@@ -317,20 +221,36 @@ class PulseAudioCapture : public IAudioCapture {
 
   void SetHostSilence(bool silence) override { silence_host_ = silence; }
 
+  void SetAudioSyncOffsetMs(int offset_ms) override {
+    has_sync_offset_override_.store(true);
+    audio_sync_offset_ms_.store(std::clamp(offset_ms, -500, 500));
+  }
+
+  void SetCompensateHostSinkLatency(bool compensate) override {
+    has_compensate_override_.store(true);
+    compensate_host_sink_latency_.store(compensate);
+  }
+
   bool Start(int sample_rate, int channels) override {
     Stop();
     sample_rate_ = sample_rate > 0 ? std::max(sample_rate, 100) : 48000;
     channels_ = channels > 0 ? channels : 2;
-    timeline_.Invalidate();
-    rate_tracker_.Reset();
-    cumulative_bytes_ = 0;
-    last_step_ns_ = 1000000000LL * (sample_rate_ / 100) / sample_rate_;
-    last_rate_tune_us_ = 0;
+    if (!has_sync_offset_override_.load()) {
+      audio_sync_offset_ms_.store(
+          std::clamp(ConfigStore::Instance().Get().audio_sync_offset_ms, -500, 500));
+    }
+    if (!has_compensate_override_.load()) {
+      compensate_host_sink_latency_.store(
+          ConfigStore::Instance().Get().compensate_host_sink_latency);
+    }
+    ResetStreamStateForSwitch();
     last_rate_log_us_ = 0;
     last_logged_ppm_ = 0.0;
     have_rate_log_ = false;
-    warned_high_latency_ = false;
     last_anchor_log_us_ = 0;
+    sink_event_pending_ = false;
+    sink_changed_ = false;
+    pending_new_sink_.clear();
 
     ml_ = pa_mainloop_new();
     if (!ml_) {
@@ -375,6 +295,29 @@ class PulseAudioCapture : public IAudioCapture {
       return false;
     }
     pa_context_set_state_callback(ctx_, nullptr, nullptr);
+
+    // Subscribe to server/sink events so default-sink switches reopen cleanly
+    // onto <new_sink>.monitor without waiting for session reconnect.
+    pa_context_set_subscribe_callback(
+        ctx_,
+        [](pa_context*, pa_subscription_event_type_t t, uint32_t, void* userdata) {
+          auto* self = static_cast<PulseAudioCapture*>(userdata);
+          const auto fac =
+              static_cast<pa_subscription_event_type_t>(t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK);
+          if (fac == PA_SUBSCRIPTION_EVENT_SERVER || fac == PA_SUBSCRIPTION_EVENT_SINK) {
+            self->sink_event_pending_ = true;
+          }
+        },
+        this);
+    if (pa_operation* sub_op =
+            pa_context_subscribe(ctx_,
+                                 static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SERVER |
+                                                                     PA_SUBSCRIPTION_MASK_SINK),
+                                 nullptr,
+                                 nullptr)) {
+      pa_operation_unref(sub_op);
+    }
+
     // Only the default sink's monitor is system audio. If the server cannot
     // name its default sink, refuse the stream: a null device records the
     // default source, which on any machine with a microphone is the
@@ -386,26 +329,111 @@ class PulseAudioCapture : public IAudioCapture {
       CleanupPulse();
       return false;
     }
+    if (compensate_host_sink_latency_.load()) {
+      int64_t sink_lat = 0;
+      if (PulseQuerySinkLatency(ctx_, ml_, sink_name, &sink_lat)) {
+        host_sink_latency_us_ = sink_lat;
+      }
+    }
+
+    if (!ConnectMonitorStream(sink_name, /*check_running=*/false)) {
+      LOG_WARN << "PulseAudio record connect failed, falling back to Synthetic Audio";
+      CleanupPulse();
+      return false;
+    }
+
+    // Host-speaker muting is not possible from this side of the monitor: on
+    // PulseAudio and PipeWire the sink's monitor is tapped after the sink
+    // volume, so zeroing or muting the sink silences the capture as well and
+    // the receiver gets pure silence while every log still says audio is on.
+    // Silencing only the room needs every stream rerouted through a null sink
+    // first; until that exists, the room plays and the TV gets the audio.
+    if (silence_host_) {
+      LOG_INFO << "Host speakers play during a cast: the PulseAudio monitor is tapped after the "
+                  "sink volume, so muting the sink would also silence the TV stream";
+    }
+
+    running_ = true;
+    capture_thread_ = std::thread(&PulseAudioCapture::CaptureLoop, this);
+    LOG_INFO << "Started PulseAudio Loopback Capture (" << sample_rate_ << " Hz, " << channels_
+             << " channels, device=" << record_device_ << ")";
+    return true;
+  }
+
+  void Stop() override {
+    running_ = false;
+    // Joinable also when the capture loop stopped itself (stream terminated);
+    // an unjoined std::thread aborts the process in its destructor.
+    if (capture_thread_.joinable()) {
+      if (ml_) {
+        pa_mainloop_wakeup(ml_);
+      }
+      JoinOrDetach(capture_thread_, 500, "PulseAudio capture");
+    }
+    CleanupPulse();
+  }
+
+  bool IsCapturing() const override { return running_.load(); }
+
+  void SetAudioCallback(AudioCallback callback) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    callback_ = std::move(callback);
+  }
+
+ private:
+  void ResetPhaseErrorSmoother() {
+    smoothed_phase_err_us_ = 0.0;
+    have_smoothed_phase_err_ = false;
+  }
+
+  void ResetStreamStateForSwitch() {
+    timeline_.Invalidate();
+    rate_tracker_.Reset();
+    cumulative_bytes_ = 0;
+    tracked_ppm_ = 0.0;
+    last_phase_ppm_ = 0.0;
+    last_step_ns_ = 1000000000LL * (sample_rate_ / 100) / sample_rate_;
+    last_rate_tune_us_ = 0;
+    warned_high_latency_ = false;
+    have_smoothed_latency_ = false;
+    smoothed_latency_us_ = 0.0;
+    ResetPhaseErrorSmoother();
+    startup_latency_zero_ = false;
+    had_real_pcm_ = false;
+    host_sink_latency_us_ = 0;
+    pa_has_sink_usec_ = false;
+    max_quantum_ms_ = 10;
+    last_reanchor_wall_ts_ = {};
+    last_sink_query_us_ = 0;
+  }
+
+  bool ConnectMonitorStream(const std::string& sink_name, bool check_running) {
+    if (!ctx_ || !ml_ || sink_name.empty()) return false;
+    if (stream_) {
+      pa_stream_set_state_callback(stream_, nullptr, nullptr);
+      pa_stream_disconnect(stream_);
+      pa_stream_unref(stream_);
+      stream_ = nullptr;
+    }
+
+    active_sink_ = sink_name;
     record_device_ = sink_name + ".monitor";
 
-    pa_sample_spec ss;
+    pa_sample_spec ss{};
     ss.format = PA_SAMPLE_S16LE;
     ss.rate = static_cast<uint32_t>(sample_rate_);
     ss.channels = static_cast<uint8_t>(channels_);
 
-    uint32_t frag = static_cast<uint32_t>((sample_rate_ / 100) * channels_ * sizeof(int16_t));
+    const uint32_t frag = static_cast<uint32_t>((sample_rate_ / 100) * channels_ * sizeof(int16_t));
     pa_buffer_attr ba{};
     ba.fragsize = frag;
-    ba.maxlength = frag * 3;
+    ba.maxlength = frag * 16;  // 160 ms accommodates >=2048 PipeWire quantums & IDR bursts
     ba.tlength = static_cast<uint32_t>(-1);
     ba.prebuf = static_cast<uint32_t>(-1);
     ba.minreq = static_cast<uint32_t>(-1);
 
     stream_ = pa_stream_new(ctx_, "System Audio Loopback", &ss, nullptr);
-    if (!stream_) {
-      CleanupPulse();
-      return false;
-    }
+    if (!stream_) return false;
 
     int stream_phase = 0;
     pa_stream_set_state_callback(
@@ -421,108 +449,124 @@ class PulseAudioCapture : public IAudioCapture {
         },
         &stream_phase);
 
-    pa_stream_flags_t flags = static_cast<pa_stream_flags_t>(
+    const pa_stream_flags_t flags = static_cast<pa_stream_flags_t>(
         PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_INTERPOLATE_TIMING);
-    const char* dev = record_device_.empty() ? nullptr : record_device_.c_str();
-    if (pa_stream_connect_record(stream_, dev, &ba, flags) < 0) {
-      LOG_WARN << "PulseAudio record connect failed, falling back to Synthetic Audio";
-      CleanupPulse();
+    if (pa_stream_connect_record(stream_, record_device_.c_str(), &ba, flags) < 0) {
+      pa_stream_set_state_callback(stream_, nullptr, nullptr);
+      pa_stream_unref(stream_);
+      stream_ = nullptr;
       return false;
     }
-    auto rec_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+
+    const auto rec_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (stream_phase == 0 && std::chrono::steady_clock::now() < rec_deadline) {
+      if (check_running && !running_.load()) {
+        stream_phase = -1;
+        break;
+      }
       if (pa_mainloop_iterate(ml_, 1, nullptr) < 0) {
         stream_phase = -1;
         break;
       }
     }
+    pa_stream_set_state_callback(stream_, nullptr, nullptr);
     if (stream_phase != 1) {
-      LOG_WARN << "PulseAudio record stream not ready, falling back to Synthetic Audio";
-      pa_stream_set_state_callback(stream_, nullptr, nullptr);
-      CleanupPulse();
+      pa_stream_disconnect(stream_);
+      pa_stream_unref(stream_);
+      stream_ = nullptr;
       return false;
     }
-    pa_stream_set_state_callback(stream_, nullptr, nullptr);
-    if (silence_host_) {
-      int prev_mute = 0;
-      pa_cvolume prev_volume{};
-      if (PulseGetSinkPlayback(sink_name, &prev_mute, &prev_volume)) {
-        pa_cvolume silent{};
-        unsigned ch = prev_volume.channels > 0 ? prev_volume.channels : 2;
-        pa_cvolume_set(&silent, ch, PA_VOLUME_MUTED);
-        // Record the pre-cast state *before* mutating anything. Each call below
-        // opens its own connection and can fail on its own, so the restore
-        // record must not depend on all of them succeeding: a volume that was
-        // zeroed and then never put back leaves the user's sink silent for the
-        // rest of the login session.
-        muted_sink_ = sink_name;
-        saved_sink_mute_ = prev_mute;
-        saved_sink_volume_ = prev_volume;
-        have_saved_volume_ = true;
-        // Track which sub-state actually changed, so Stop() undoes exactly
-        // those and nothing more.
-        sink_volume_zeroed_ = PulseSetSinkVolume(sink_name, silent);
-        sink_unmuted_ = prev_mute ? PulseSetSinkMute(sink_name, 0) : false;
-        if (sink_volume_zeroed_) {
-          LOG_INFO << "Silenced local playback on " << sink_name
-                   << " (volume 0, unmuted so monitor keeps running)";
-        } else {
-          LOG_WARN << "Could not silence local sink " << sink_name
-                   << "; host speakers may still play";
+    if (!(check_running && !running_.load())) {
+      int timing_done = 0;
+      if (pa_operation* timing_op = pa_stream_update_timing_info(
+              stream_,
+              [](pa_stream*, int, void* userdata) { *static_cast<int*>(userdata) = 1; },
+              &timing_done)) {
+        const auto timing_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(30);
+        while (timing_done == 0) {
+          if (check_running && !running_.load()) break;
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= timing_deadline) break;
+          const int64_t rem_us =
+              std::chrono::duration_cast<std::chrono::microseconds>(timing_deadline - now).count();
+          const int timeout_us = static_cast<int>(std::max<int64_t>(rem_us, 1));
+          if (pa_mainloop_prepare(ml_, timeout_us) < 0 || pa_mainloop_poll(ml_) < 0 ||
+              pa_mainloop_dispatch(ml_) < 0) {
+            break;
+          }
         }
-        if (!sink_volume_zeroed_ && !sink_unmuted_) {
-          muted_sink_.clear();  // nothing changed, so nothing to restore
-        }
-      } else {
-        LOG_WARN << "Could not read local sink " << sink_name << "; host speakers may still play";
+        if (timing_done == 0) pa_operation_cancel(timing_op);
+        pa_operation_unref(timing_op);
       }
     }
-
-    running_ = true;
-    capture_thread_ = std::thread(&PulseAudioCapture::CaptureLoop, this);
-    LOG_INFO << "Started PulseAudio Loopback Capture (" << sample_rate_ << " Hz, " << channels_
-             << " channels, device=" << (dev ? dev : "default") << ")";
+    if (check_running && !running_.load()) {
+      pa_stream_disconnect(stream_);
+      pa_stream_unref(stream_);
+      stream_ = nullptr;
+      return false;
+    }
+    pa_usec_t startup_latency = 0;
+    int startup_negative = 0;
+    startup_latency_zero_ =
+        (pa_stream_get_latency(stream_, &startup_latency, &startup_negative) < 0 ||
+         startup_latency == 0);
     return true;
   }
 
-  void Stop() override {
-    running_ = false;
-    // Joinable also when the capture loop stopped itself (stream terminated);
-    // an unjoined std::thread aborts the process in its destructor.
-    if (capture_thread_.joinable()) {
-      if (ml_) {
-        pa_mainloop_wakeup(ml_);
-      }
-      JoinOrDetach(capture_thread_, 500, "PulseAudio capture");
-    }
-    CleanupPulse();
-    if (!muted_sink_.empty()) {
-      // Restore the mute first: the volume is what was zeroed, so putting the
-      // volume back while the sink is still unmuted would briefly play the
-      // stream the user asked to silence.
-      if (sink_unmuted_) {
-        PulseSetSinkMute(muted_sink_, saved_sink_mute_);
-      }
-      if (sink_volume_zeroed_ && have_saved_volume_) {
-        PulseSetSinkVolume(muted_sink_, saved_sink_volume_);
-      }
-      LOG_INFO << "Restored local playback on " << muted_sink_;
-      muted_sink_.clear();
-      have_saved_volume_ = false;
-      sink_volume_zeroed_ = false;
-      sink_unmuted_ = false;
-    }
+  void ScheduleServerInfoQuery() {
+    if (!ctx_ || server_info_op_) return;
+    server_info_op_ = pa_context_get_server_info(
+        ctx_,
+        [](pa_context*, const pa_server_info* info, void* userdata) {
+          auto* self = static_cast<PulseAudioCapture*>(userdata);
+          if (self->server_info_op_) {
+            pa_operation_unref(self->server_info_op_);
+            self->server_info_op_ = nullptr;
+          }
+          if (info && info->default_sink_name && info->default_sink_name[0]) {
+            const std::string new_sink = info->default_sink_name;
+            if (new_sink != self->active_sink_) {
+              self->pending_new_sink_ = new_sink;
+              self->sink_changed_ = true;
+            }
+          }
+        },
+        this);
   }
 
-  bool IsCapturing() const override { return running_.load(); }
-
-  void SetAudioCallback(AudioCallback callback) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    callback_ = std::move(callback);
+  void ScheduleSinkLatencyQuery() {
+    if (!ctx_ || active_sink_.empty() || sink_info_op_) return;
+    sink_info_op_ = pa_context_get_sink_info_by_name(
+        ctx_,
+        active_sink_.c_str(),
+        [](pa_context*, const pa_sink_info* info, int eol, void* userdata) {
+          auto* self = static_cast<PulseAudioCapture*>(userdata);
+          if (eol != 0) {
+            if (self->sink_info_op_) {
+              pa_operation_unref(self->sink_info_op_);
+              self->sink_info_op_ = nullptr;
+            }
+            return;
+          }
+          if (info) {
+            self->host_sink_latency_us_ = static_cast<int64_t>(info->latency);
+          }
+        },
+        this);
   }
 
- private:
   void CleanupPulse() {
+    if (server_info_op_) {
+      pa_operation_cancel(server_info_op_);
+      pa_operation_unref(server_info_op_);
+      server_info_op_ = nullptr;
+    }
+    if (sink_info_op_) {
+      pa_operation_cancel(sink_info_op_);
+      pa_operation_unref(sink_info_op_);
+      sink_info_op_ = nullptr;
+    }
     if (stream_) {
       pa_stream_set_state_callback(stream_, nullptr, nullptr);
       pa_stream_disconnect(stream_);
@@ -530,6 +574,7 @@ class PulseAudioCapture : public IAudioCapture {
       stream_ = nullptr;
     }
     if (ctx_) {
+      pa_context_set_subscribe_callback(ctx_, nullptr, nullptr);
       pa_context_set_state_callback(ctx_, nullptr, nullptr);
       pa_context_disconnect(ctx_);
       pa_context_unref(ctx_);
@@ -551,31 +596,78 @@ class PulseAudioCapture : public IAudioCapture {
     LOG_WARN << message;
   }
 
-  // Projects the content instant of the oldest buffered 10 ms frame from the
-  // PulseAudio record latency. Used to anchor the fixed-step timeline.
-  std::chrono::steady_clock::time_point MeasuredFrameTime(std::chrono::steady_clock::time_point now,
-                                                          size_t pending_frames,
-                                                          int samples_per_frame) {
-    int64_t latency_us = 0;
+  void UpdateLatencyEma(bool force_reset) {
+    int64_t raw_latency_us = 0;
+    bool have_latency = false;
+    bool has_sink_usec = false;
     if (stream_) {
       pa_usec_t pa_latency = 0;
       int negative = 0;
-      if (pa_stream_get_latency(stream_, &pa_latency, &negative) >= 0 && !negative) {
-        latency_us = static_cast<int64_t>(pa_latency);
+      if (pa_stream_get_latency(stream_, &pa_latency, &negative) >= 0) {
+        raw_latency_us =
+            negative ? -static_cast<int64_t>(pa_latency) : static_cast<int64_t>(pa_latency);
+        have_latency = true;
+        if (negative) {
+          has_sink_usec = true;
+        }
       }
+      if (const pa_timing_info* ti = pa_stream_get_timing_info(stream_)) {
+        if (ti->sink_usec > 0) {
+          has_sink_usec = true;
+        }
+      }
+    }
+    pa_has_sink_usec_ = has_sink_usec;
+    if (!have_latency) return;
+
+    if (compensate_host_sink_latency_.load() && !has_sink_usec) {
+      raw_latency_us -= host_sink_latency_us_;
+    }
+
+    if (force_reset || !have_smoothed_latency_ ||
+        std::abs(static_cast<double>(raw_latency_us) - smoothed_latency_us_) >
+            kLatencyJumpResetUs) {
+      smoothed_latency_us_ = static_cast<double>(raw_latency_us);
+      have_smoothed_latency_ = true;
+    } else {
+      smoothed_latency_us_ = (1.0 - kLatencyEmaAlpha) * smoothed_latency_us_ +
+                             kLatencyEmaAlpha * static_cast<double>(raw_latency_us);
+    }
+  }
+
+  // Projects the content instant of the oldest buffered byte in |pending| from
+  // the smoothed signed PulseAudio latency and optional host sink/sync offset.
+  std::chrono::steady_clock::time_point MeasuredFrameTime(std::chrono::steady_clock::time_point now,
+                                                          size_t pending_bytes) {
+    int64_t latency_us = have_smoothed_latency_ ? std::llround(smoothed_latency_us_) : 0;
+    if (!have_smoothed_latency_ && compensate_host_sink_latency_.load() && !pa_has_sink_usec_) {
+      latency_us -= host_sink_latency_us_;
     }
     if (latency_us > 250000 && !warned_high_latency_) {
       warned_high_latency_ = true;
       LOG_INFO << "PulseAudio sink latency is " << (latency_us / 1000)
                << " ms; audio is anchored to the sink's playout instant";
     }
-    const size_t remaining_frames = std::max<size_t>(pending_frames, 1);
-    const int64_t frame_duration_us =
-        static_cast<int64_t>(samples_per_frame) * 1000000 / sample_rate_;
-    const int64_t age_us = static_cast<int64_t>(remaining_frames - 1) * frame_duration_us;
-    const int64_t max_age_us = kMaxAnchorAgeMs * 1000;
-    const int64_t projected_age_us = std::clamp<int64_t>(latency_us + age_us, 0, max_age_us);
-    return now - std::chrono::microseconds(projected_age_us);
+    const int64_t bytes_per_sec =
+        static_cast<int64_t>(sample_rate_) * channels_ * static_cast<int64_t>(sizeof(int16_t));
+    const int64_t rem_pending_us =
+        bytes_per_sec > 0 ? (static_cast<int64_t>(pending_bytes) * 1000000LL) / bytes_per_sec : 0;
+    const int64_t max_age_us = kMaxAnchorAgeMs * 1000LL;
+    const int64_t projected_age_us =
+        std::clamp<int64_t>(latency_us + rem_pending_us, -max_age_us, max_age_us);
+    const int64_t offset_us = static_cast<int64_t>(audio_sync_offset_ms_.load()) * 1000LL;
+    return now - std::chrono::microseconds(projected_age_us) + std::chrono::microseconds(offset_us);
+  }
+
+  void ApplyCombinedStep(int samples_per_frame, double phase_ppm) {
+    last_phase_ppm_ = phase_ppm;
+    const double total_ppm = std::clamp(tracked_ppm_ + phase_ppm, -kMaxTrackedPpm, kMaxTrackedPpm);
+    const int64_t nominal_step_ns = 1000000000LL * samples_per_frame / sample_rate_;
+    const int64_t adjusted_step_ns = TimelineStepNsForClockPpm(nominal_step_ns, total_ppm);
+    last_step_ns_ = adjusted_step_ns;
+    if (timeline_.valid()) {
+      timeline_.SetStepNanoseconds(adjusted_step_ns);
+    }
   }
 
   // Follows the sound card's clock instead of the nominal 48 kHz grid. The
@@ -591,15 +683,8 @@ class PulseAudioCapture : public IAudioCapture {
     double ppm = 0.0;
     if (!rate_tracker_.EstimatePpm(now, nominal_units_per_second, &ppm)) return;
     ppm = std::clamp(ppm, -kMaxTrackedPpm, kMaxTrackedPpm);
-
-    // A fast card produces the same 480 samples in less than 10 ms, so the
-    // timestamp step is the nominal duration divided by the rate ratio.
-    const int64_t nominal_step_ns = 1000000000LL * samples_per_frame / sample_rate_;
-    const int64_t adjusted_step_ns = TimelineStepNsForClockPpm(nominal_step_ns, ppm);
-    last_step_ns_ = adjusted_step_ns;
-    if (timeline_.valid()) {
-      timeline_.SetStepNanoseconds(adjusted_step_ns);
-    }
+    tracked_ppm_ = ppm;
+    ApplyCombinedStep(samples_per_frame, last_phase_ppm_);
 
     if ((!have_rate_log_ || std::abs(ppm - last_logged_ppm_) >= 25.0) &&
         (!have_rate_log_ || now_us - last_rate_log_us_ >= kRateLogIntervalUs)) {
@@ -636,9 +721,14 @@ class PulseAudioCapture : public IAudioCapture {
   void CaptureLoop() {
     const int samples_per_frame = sample_rate_ / 100;
     const size_t frame_bytes = static_cast<size_t>(samples_per_frame * channels_ * sizeof(int16_t));
+    const auto frame_duration =
+        std::chrono::microseconds(1000000LL * samples_per_frame / sample_rate_);
+    const int64_t bytes_per_sec =
+        static_cast<int64_t>(sample_rate_) * channels_ * static_cast<int64_t>(sizeof(int16_t));
     std::vector<uint8_t> pending;
     std::vector<uint8_t> silence(frame_bytes, 0);
-    auto last_cork_warn = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto last_pulled_wall_ts = std::chrono::steady_clock::now();
+    auto last_cork_warn = last_pulled_wall_ts - std::chrono::seconds(10);
 
     while (running_.load()) {
       // pa_mainloop_prepare takes microseconds (-1 = block). 5 ms wakes promptly
@@ -651,9 +741,50 @@ class PulseAudioCapture : public IAudioCapture {
       }
       pa_mainloop_dispatch(ml_);
 
+      if (sink_event_pending_) {
+        sink_event_pending_ = false;
+        ScheduleServerInfoQuery();
+        if (compensate_host_sink_latency_.load()) {
+          ScheduleSinkLatencyQuery();
+        }
+      }
+
+      if (sink_changed_) {
+        const std::string new_sink = pending_new_sink_;
+        sink_changed_ = false;
+        pending.clear();
+        ResetStreamStateForSwitch();
+        if (ConnectMonitorStream(new_sink, /*check_running=*/true)) {
+          LOG_INFO << "PulseAudio default sink changed; switched monitor capture to "
+                   << record_device_;
+          if (compensate_host_sink_latency_.load()) {
+            ScheduleSinkLatencyQuery();
+          }
+          last_pulled_wall_ts = std::chrono::steady_clock::now();
+        } else if (running_.load()) {
+          LOG_WARN << "PulseAudio failed to reopen monitor on " << new_sink << "; stopping capture";
+          running_ = false;
+          break;
+        }
+      }
+
       if (stream_) {
         const pa_stream_state_t stream_state = pa_stream_get_state(stream_);
         if (stream_state == PA_STREAM_TERMINATED || stream_state == PA_STREAM_FAILED) {
+          std::string fallback_sink;
+          if (running_.load() && ctx_ && pa_context_get_state(ctx_) == PA_CONTEXT_READY &&
+              PulseDefaultSinkName(ctx_, ml_, &fallback_sink)) {
+            pending.clear();
+            ResetStreamStateForSwitch();
+            if (ConnectMonitorStream(fallback_sink, /*check_running=*/true)) {
+              LOG_INFO << "PulseAudio recovered monitor stream on " << record_device_;
+              if (compensate_host_sink_latency_.load()) {
+                ScheduleSinkLatencyQuery();
+              }
+              last_pulled_wall_ts = std::chrono::steady_clock::now();
+              continue;
+            }
+          }
           LOG_WARN << "PulseAudio record stream terminated; stopping capture";
           running_ = false;
           break;
@@ -661,12 +792,14 @@ class PulseAudioCapture : public IAudioCapture {
       }
 
       bool pulled = false;
+      bool corked = false;
       if (stream_ && pa_stream_get_state(stream_) == PA_STREAM_READY) {
-        if (pa_stream_is_corked(stream_)) {
-          auto now = std::chrono::steady_clock::now();
-          if (now - last_cork_warn >= std::chrono::seconds(2)) {
+        corked = (pa_stream_is_corked(stream_) != 0);
+        if (corked) {
+          auto warn_now = std::chrono::steady_clock::now();
+          if (warn_now - last_cork_warn >= std::chrono::seconds(2)) {
             LOG_WARN << "PulseAudio record stream corked/suspended; emitting silence keepalive";
-            last_cork_warn = now;
+            last_cork_warn = warn_now;
           }
         }
         for (int chunks = 0; chunks < 32; ++chunks) {
@@ -684,6 +817,16 @@ class PulseAudioCapture : public IAudioCapture {
           } else {
             pending.insert(pending.end(), nbytes, 0);
           }
+          if (bytes_per_sec > 0) {
+            const int64_t chunk_ms =
+                std::clamp<int64_t>(static_cast<int64_t>(nbytes) * 1000LL / bytes_per_sec, 10, 100);
+            if (chunk_ms >= max_quantum_ms_) {
+              max_quantum_ms_ = chunk_ms;
+            } else {
+              max_quantum_ms_ =
+                  std::clamp<int64_t>((max_quantum_ms_ * 19 + chunk_ms) / 20, 10, 100);
+            }
+          }
           cumulative_bytes_ += static_cast<int64_t>(nbytes);
           pulled = true;
           pa_stream_drop(stream_);
@@ -691,43 +834,41 @@ class PulseAudioCapture : public IAudioCapture {
       }
 
       const auto now = std::chrono::steady_clock::now();
+      const int64_t now_us = SteadyUs(now);
+      if (compensate_host_sink_latency_.load() && !pa_has_sink_usec_ &&
+          (last_sink_query_us_ == 0 ||
+           now_us - last_sink_query_us_ >= kSinkLatencyQueryIntervalUs)) {
+        last_sink_query_us_ = now_us;
+        ScheduleSinkLatencyQuery();
+      }
+
       if (pulled) {
+        last_pulled_wall_ts = now;
         rate_tracker_.AddSample(now, cumulative_bytes_);
+        const bool first_real_pcm = !had_real_pcm_;
+        had_real_pcm_ = true;
+        if (first_real_pcm && stream_) {
+          pa_usec_t latency_us = 0;
+          int negative = 0;
+          if (startup_latency_zero_ || pa_stream_get_latency(stream_, &latency_us, &negative) < 0 ||
+              latency_us == 0) {
+            if (pa_operation* op = pa_stream_update_timing_info(stream_, nullptr, nullptr)) {
+              pa_operation_unref(op);
+            }
+          }
+        }
+        UpdateLatencyEma(/*force_reset=*/first_real_pcm);
+      } else if (!have_smoothed_latency_) {
+        UpdateLatencyEma(/*force_reset=*/true);
       }
       TuneTimelineRate(now, samples_per_frame);
-      const auto anchor_bounds = std::chrono::milliseconds(kMaxAnchorAgeMs);
+
+      const auto anchor_bounds =
+          std::chrono::milliseconds(kMaxAnchorAgeMs + std::abs(audio_sync_offset_ms_.load()));
       const auto anchor_from = [&] {
-        return std::clamp(MeasuredFrameTime(now, pending.size() / frame_bytes, samples_per_frame),
-                          now - anchor_bounds,
-                          now);
+        return std::clamp(
+            MeasuredFrameTime(now, pending.size()), now - anchor_bounds, now + anchor_bounds);
       };
-
-      // Anchor on the first real PCM frame, not on the loop's first tick. A
-      // monitor stream has capture latency that is only visible once data
-      // arrives; anchoring earlier stamps that data late by the whole latency.
-      if (!timeline_.valid()) {
-        if (pending.size() < frame_bytes) continue;
-        timeline_.Reset(anchor_from(), std::chrono::microseconds(kFrameDurationUs));
-        timeline_.SetStepNanoseconds(last_step_ns_);
-      }
-
-      const int64_t emit = timeline_.FramesToEmit(now, kMaxCatchUpFrames);
-      for (int64_t i = 0; i < emit; ++i) {
-        if (pending.size() >= frame_bytes) {
-          EmitPcm(pending.data(), frame_bytes, samples_per_frame, timeline_.Next());
-          pending.erase(pending.begin(),
-                        pending.begin() + static_cast<std::ptrdiff_t>(frame_bytes));
-        } else {
-          EmitPcm(silence.data(), silence.size(), samples_per_frame, timeline_.Next());
-        }
-      }
-
-      if (timeline_.NeedsReanchor(now, kReanchorThresholdFrames)) {
-        WarnRateLimited(now, "PulseAudio capture fell behind; re-anchoring audio timeline");
-        timeline_.Reset(std::clamp(anchor_from(), now - anchor_bounds, now),
-                        std::chrono::microseconds(kFrameDurationUs));
-        timeline_.SetStepNanoseconds(last_step_ns_);
-      }
 
       const size_t pending_frames = pending.size() / frame_bytes;
       if (pending_frames > static_cast<size_t>(kMaxPendingFrames)) {
@@ -736,41 +877,157 @@ class PulseAudioCapture : public IAudioCapture {
             (pending_frames - static_cast<size_t>(kMaxPendingFrames)) * frame_bytes;
         pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(excess_bytes));
       }
+
+      if (pulled) {
+        if (!timeline_.valid()) {
+          // Wait until at least one complete 10 ms frame has arrived before
+          // anchoring on real PCM (unless idle grace expires below).
+          if (pending.size() >= frame_bytes) {
+            timeline_.Reset(anchor_from(), frame_duration);
+            ResetPhaseErrorSmoother();
+            ApplyCombinedStep(samples_per_frame, 0.0);
+          }
+        } else {
+          const auto expected_next = anchor_from();
+          const int64_t phase_err_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                           expected_next - timeline_.Peek())
+                                           .count();
+          if (std::abs(phase_err_us) > kPhaseReanchorThresholdUs) {
+            const bool behind_floor = phase_err_us < 0 && timeline_.HasOutput() &&
+                                      SteadyUs(expected_next) <= timeline_.LastOutputNs() / 1000;
+            const bool cooldown_ok = last_reanchor_wall_ts_.time_since_epoch().count() == 0 ||
+                                     now - last_reanchor_wall_ts_ >= std::chrono::milliseconds(200);
+            if (!behind_floor || cooldown_ok) {
+              WarnRateLimited(now, "PulseAudio audio timeline phase jump; re-anchoring cleanly");
+              timeline_.ReanchorPreservingRate(expected_next);
+              last_reanchor_wall_ts_ = now;
+              ResetPhaseErrorSmoother();
+              ApplyCombinedStep(samples_per_frame, 0.0);
+            }
+          } else {
+            smoothed_phase_err_us_ = have_smoothed_phase_err_
+                                         ? ((1.0 - kPhaseEmaAlpha) * smoothed_phase_err_us_ +
+                                            kPhaseEmaAlpha * static_cast<double>(phase_err_us))
+                                         : static_cast<double>(phase_err_us);
+            have_smoothed_phase_err_ = true;
+            double excess_us = 0.0;
+            if (smoothed_phase_err_us_ > kPhaseDeadbandUs) {
+              excess_us = smoothed_phase_err_us_ - kPhaseDeadbandUs;
+            } else if (smoothed_phase_err_us_ < -kPhaseDeadbandUs) {
+              excess_us = smoothed_phase_err_us_ + kPhaseDeadbandUs;
+            }
+            const double phase_ppm =
+                excess_us != 0.0
+                    ? std::clamp(-excess_us / kPhaseTimeConstantSec, -kMaxPhasePpm, kMaxPhasePpm)
+                    : 0.0;
+            ApplyCombinedStep(samples_per_frame, phase_ppm);
+          }
+        }
+
+        if (timeline_.valid()) {
+          while (pending.size() >= frame_bytes) {
+            EmitPcm(pending.data(), frame_bytes, samples_per_frame, timeline_.Next());
+            pending.erase(pending.begin(),
+                          pending.begin() + static_cast<std::ptrdiff_t>(frame_bytes));
+          }
+        }
+        continue;
+      }
+
+      // No audio pulled on this mainloop wake: drain any complete queued frames
+      // first if already anchored, otherwise apply idle/corked silence grace.
+      if (timeline_.valid() && pending.size() >= frame_bytes) {
+        while (pending.size() >= frame_bytes) {
+          EmitPcm(pending.data(), frame_bytes, samples_per_frame, timeline_.Next());
+          pending.erase(pending.begin(),
+                        pending.begin() + static_cast<std::ptrdiff_t>(frame_bytes));
+        }
+      }
+
+      const auto idle_grace = std::chrono::milliseconds(std::max<int64_t>(60, max_quantum_ms_ * 2));
+      if (corked || (now - last_pulled_wall_ts >= idle_grace)) {
+        // Flush any partial real tail padded with zeros so pending stays clean
+        // and idle silence does not sit behind partial buffered audio.
+        if (!pending.empty() && pending.size() < frame_bytes) {
+          if (!timeline_.valid()) {
+            timeline_.Reset(anchor_from(), frame_duration);
+            ResetPhaseErrorSmoother();
+            ApplyCombinedStep(samples_per_frame, 0.0);
+          }
+          pending.resize(frame_bytes, 0);
+          EmitPcm(pending.data(), frame_bytes, samples_per_frame, timeline_.Next());
+          pending.clear();
+        }
+
+        const auto target_now = anchor_from();
+        if (!timeline_.valid()) {
+          timeline_.Reset(target_now - frame_duration, frame_duration);
+          ResetPhaseErrorSmoother();
+          ApplyCombinedStep(samples_per_frame, 0.0);
+        } else if (target_now - timeline_.Peek() > frame_duration * kReanchorThresholdFrames) {
+          WarnRateLimited(now, "PulseAudio idle silence fell behind; re-anchoring timeline");
+          timeline_.ReanchorPreservingRate(target_now - frame_duration);
+          ResetPhaseErrorSmoother();
+          ApplyCombinedStep(samples_per_frame, 0.0);
+        }
+
+        const int64_t behind = (target_now > timeline_.Peek())
+                                   ? ((target_now - timeline_.Peek()) / frame_duration)
+                                   : 0;
+        const int64_t idle_emit = std::min<int64_t>(behind, kMaxCatchUpFrames);
+        for (int64_t i = 0; i < idle_emit; ++i) {
+          EmitPcm(silence.data(), silence.size(), samples_per_frame, timeline_.Next());
+        }
+      }
     }
   }
 
   pa_mainloop* ml_ = nullptr;
   pa_context* ctx_ = nullptr;
   pa_stream* stream_ = nullptr;
+  pa_operation* server_info_op_ = nullptr;
+  pa_operation* sink_info_op_ = nullptr;
+  std::string active_sink_;
   std::string record_device_;
+  bool sink_event_pending_ = false;
+  bool sink_changed_ = false;
+  std::string pending_new_sink_;
   int sample_rate_ = 48000;
   MediaTimeline timeline_;
   AudioRateTracker rate_tracker_;
   int64_t cumulative_bytes_ = 0;
+  double tracked_ppm_ = 0.0;
+  double last_phase_ppm_ = 0.0;
   int64_t last_step_ns_ = 10000000;
   int64_t last_rate_tune_us_ = 0;
   int64_t last_rate_log_us_ = 0;
   bool have_rate_log_ = false;
   bool warned_high_latency_ = false;
+  bool have_smoothed_latency_ = false;
+  double smoothed_latency_us_ = 0.0;
+  bool have_smoothed_phase_err_ = false;
+  double smoothed_phase_err_us_ = 0.0;
+  bool startup_latency_zero_ = false;
+  bool had_real_pcm_ = false;
+  int64_t host_sink_latency_us_ = 0;
+  bool pa_has_sink_usec_ = false;
+  int64_t max_quantum_ms_ = 10;
+  int64_t last_sink_query_us_ = 0;
+  std::chrono::steady_clock::time_point last_reanchor_wall_ts_{};
   double last_logged_ppm_ = 0.0;
   int64_t last_anchor_log_us_ = 0;
   int channels_ = 2;
   std::atomic<bool> running_{false};
-  // Off by default: zeroing the user's default sink is a side effect only the
-  // casting path asks for, explicitly, through SetHostSilence(). A caller that
-  // never sets it (tools/poc-encode) used to silence the developer's speakers
-  // on the first frame and only restore them on Stop().
+  // What the caller asked for. It no longer changes any sink state: see the
+  // monitor-tap note in Start().
   std::atomic<bool> silence_host_{false};
+  std::atomic<bool> has_sync_offset_override_{false};
+  std::atomic<int> audio_sync_offset_ms_{0};
+  std::atomic<bool> has_compensate_override_{false};
+  std::atomic<bool> compensate_host_sink_latency_{false};
   std::thread capture_thread_;
   std::mutex mutex_;
   AudioCallback callback_;
-  std::string muted_sink_;
-  int saved_sink_mute_ = 0;
-  pa_cvolume saved_sink_volume_{};
-  bool have_saved_volume_ = false;
-  // What the sink silencing actually changed, so Stop() restores only that.
-  bool sink_volume_zeroed_ = false;
-  bool sink_unmuted_ = false;
 };
 #endif
 

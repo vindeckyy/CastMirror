@@ -24,6 +24,8 @@ struct NegotiatedStreamParams {
   uint8_t rtp_payload_type = 96;
   int bit_rate = 5000000;
   int target_delay_ms = 400;
+  bool supports_adaptive_playout_delay = true;
+  std::string cast_mode;
   StreamEncryptionKeys keys;
 };
 
@@ -31,6 +33,7 @@ struct NegotiatedSessionParams {
   uint16_t receiver_udp_port = 0;
   bool has_audio = false;
   bool has_video = false;
+  std::string cast_mode;
   NegotiatedStreamParams audio_stream;
   NegotiatedStreamParams video_stream;
   Resolution max_display_resolution{1920, 1080};
@@ -52,7 +55,9 @@ class MirroringNegotiator {
   static bool ParseAnswerJson(const std::string& answer_json,
                               const StreamEncryptionKeys& video_keys,
                               const StreamEncryptionKeys& audio_keys,
-                              NegotiatedSessionParams& out_params);
+                              NegotiatedSessionParams& out_params,
+                              VideoCodec offered_video_codec = VideoCodec::kH264,
+                              int offered_target_delay_ms = 400);
 
   static std::string BytesToHex(const uint8_t* data, size_t len);
   static bool HexToBytes(const std::string& hex, uint8_t* out, size_t max_len);

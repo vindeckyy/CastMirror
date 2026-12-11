@@ -35,11 +35,13 @@ TEST(OfferAnswerTest, CreateValidOfferJson) {
   EXPECT_EQ(audio_stream["type"], "audio_source");
   EXPECT_EQ(audio_stream["codecName"], "opus");
   EXPECT_EQ(audio_stream["aesKey"], a_keys.aes_key_hex);
+  EXPECT_EQ(audio_stream["rtpExtensions"], nlohmann::json::array({"adaptive_playout_delay"}));
 
   const auto& video_stream = offer["supportedStreams"][1];
   EXPECT_EQ(video_stream["type"], "video_source");
   EXPECT_EQ(video_stream["codecName"], "h264");
   EXPECT_EQ(video_stream["aesKey"], v_keys.aes_key_hex);
+  EXPECT_EQ(video_stream["rtpExtensions"], nlohmann::json::array({"adaptive_playout_delay"}));
 }
 
 TEST(OfferAnswerTest, ParseAnswerJson) {
@@ -225,4 +227,91 @@ TEST(OfferAnswerTest, CreateOfferJsonHandlesZeroFpsAndHighBitrateWithoutOverflow
   EXPECT_EQ(vs["maxFrameRate"], "60/1");
   EXPECT_EQ(vs["targetDelay"], 200);
   EXPECT_EQ(vs["bitRate"].get<int64_t>(), 3000000000LL);
+}
+
+TEST(OfferAnswerTest, ParseAnswerJsonParsesRtpExtensionsCastModeConstraintsAndVp8) {
+  auto v_keys = MirroringNegotiator::GenerateRandomKeys();
+  auto a_keys = MirroringNegotiator::GenerateRandomKeys();
+
+  // Flat rtpExtensions + castMode + constraints + offered VP8 preserved.
+  const std::string vp8_answer = R"({
+    "type": "ANSWER",
+    "seqNum": 7,
+    "result": "ok",
+    "answer": {
+      "castMode": "mirroring",
+      "udpPort": 33533,
+      "sendIndexes": [0, 1],
+      "ssrcs": [10001, 10002],
+      "targetDelay": 250,
+      "rtpExtensions": ["adaptive_playout_delay"],
+      "constraints": {
+        "video": {
+          "maxDimensions": {"width": 1280, "height": 720},
+          "maxBitRate": 4500000,
+          "maxDelay": 220
+        },
+        "audio": {
+          "maxBitRate": 128000,
+          "maxDelay": 200
+        }
+      }
+    }
+  })";
+
+  NegotiatedSessionParams params;
+  ASSERT_TRUE(MirroringNegotiator::ParseAnswerJson(
+      vp8_answer, v_keys, a_keys, params, VideoCodec::kVP8, 180));
+  EXPECT_EQ(params.cast_mode, "mirroring");
+  EXPECT_EQ(params.audio_stream.cast_mode, "mirroring");
+  EXPECT_EQ(params.video_stream.cast_mode, "mirroring");
+  EXPECT_TRUE(params.audio_stream.supports_adaptive_playout_delay);
+  EXPECT_TRUE(params.video_stream.supports_adaptive_playout_delay);
+  EXPECT_EQ(params.max_display_resolution, (Resolution{1280, 720}));
+  EXPECT_EQ(params.video_stream.bit_rate, 4500000);
+  EXPECT_EQ(params.audio_stream.bit_rate, 128000);
+  EXPECT_EQ(params.video_stream.target_delay_ms, 220);
+  EXPECT_EQ(params.audio_stream.target_delay_ms, 200);
+  EXPECT_NE(params.video_stream.codec_name, "h264");
+  EXPECT_EQ(params.video_stream.codec_name, "vp8");
+
+  // Explicit empty rtpExtensions disables adaptive playout delay on both streams.
+  const std::string disabled_ext_answer = R"({
+    "type": "ANSWER",
+    "seqNum": 8,
+    "result": "ok",
+    "answer": {
+      "castMode": "remoting",
+      "udpPort": 33534,
+      "sendIndexes": [0, 1],
+      "ssrcs": [10001, 10002],
+      "rtpExtensions": [],
+      "codecs": ["opus", "vp8"]
+    }
+  })";
+  NegotiatedSessionParams disabled_params;
+  ASSERT_TRUE(
+      MirroringNegotiator::ParseAnswerJson(disabled_ext_answer, v_keys, a_keys, disabled_params));
+  EXPECT_EQ(disabled_params.cast_mode, "remoting");
+  EXPECT_FALSE(disabled_params.audio_stream.supports_adaptive_playout_delay);
+  EXPECT_FALSE(disabled_params.video_stream.supports_adaptive_playout_delay);
+  EXPECT_EQ(disabled_params.video_stream.codec_name, "vp8");
+
+  // Nested per-stream rtpExtensions disables audio while keeping video enabled.
+  const std::string nested_ext_answer = R"({
+    "type": "ANSWER",
+    "seqNum": 9,
+    "result": "ok",
+    "answer": {
+      "udpPort": 33535,
+      "sendIndexes": [0, 1],
+      "ssrcs": [10001, 10002],
+      "rtpExtensions": [[], ["adaptive_playout_delay"]]
+    }
+  })";
+  NegotiatedSessionParams nested_params;
+  ASSERT_TRUE(
+      MirroringNegotiator::ParseAnswerJson(nested_ext_answer, v_keys, a_keys, nested_params));
+  EXPECT_FALSE(nested_params.audio_stream.supports_adaptive_playout_delay);
+  EXPECT_TRUE(nested_params.video_stream.supports_adaptive_playout_delay);
 }

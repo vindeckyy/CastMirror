@@ -16,6 +16,7 @@
 #include <windows.foundation.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -92,6 +93,9 @@ struct WgcWindowSource::Impl {
   // every video timestamp for the whole session.
   std::chrono::steady_clock::time_point present_ts{};
   bool have_present_ts = false;
+  int64_t sleep_offset_ns = 0;
+  int64_t wgc_baseline_lag_ns = 0;
+  bool have_wgc_baseline = false;
 
   ~Impl() {
     // Closing releases the capture (and the yellow border) promptly instead of
@@ -234,12 +238,53 @@ WgcWindowSource::FrameResult WgcWindowSource::TryGetFrame(CapturedVideoFrame* ou
     frame = std::move(newer);
   }
 
-  // The frame's own content instant, so window capture shares one timeline with
-  // desktop capture and with the QPC-stamped audio.
+  // The frame's own content instant, converted via calibrated WGC interrupt
+  // time with S3/S0ix sleep re-calibration so window capture shares one
+  // timeline with desktop capture and QPC-stamped audio.
   ABI::Windows::Foundation::TimeSpan system_relative{};
   const int64_t ticks =
       SUCCEEDED(frame->get_SystemRelativeTime(&system_relative)) ? system_relative.Duration : 0;
-  const auto content_ts = ResolveContentInstant(ticks, &s.present_ts, &s.have_present_ts);
+  std::chrono::steady_clock::time_point content_ts{};
+  bool is_synthetic_seed = false;
+  if (ticks > 0) {
+    auto ts = CalibratedWgcTimeToSteadyClock(ticks) +
+              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::nanoseconds(s.sleep_offset_ns));
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t age_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - ts).count();
+    if (!s.have_wgc_baseline) {
+      if (age_ns >= -50'000'000LL && age_ns <= 500'000'000LL) {
+        s.wgc_baseline_lag_ns = std::clamp<int64_t>(age_ns, 0, 100'000'000LL);
+      } else {
+        // Sleep occurred before capture started or unbiased interrupt time was
+        // unavailable; anchor to a nominal WGC lag baseline.
+        constexpr int64_t kDefaultWgcLagNs = 16'000'000LL;
+        s.sleep_offset_ns += age_ns - kDefaultWgcLagNs;
+        ts = CalibratedWgcTimeToSteadyClock(ticks) +
+             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                 std::chrono::nanoseconds(s.sleep_offset_ns));
+        s.wgc_baseline_lag_ns = kDefaultWgcLagNs;
+      }
+      s.have_wgc_baseline = true;
+    } else if (age_ns < -50'000'000LL || age_ns > 500'000'000LL) {
+      // S3/S0ix sleep paused QueryUnbiasedInterruptTime while QPC kept ticking;
+      // re-anchor sleep_offset_ns to restore the pre-sleep lag baseline.
+      s.sleep_offset_ns += age_ns - s.wgc_baseline_lag_ns;
+      ts = CalibratedWgcTimeToSteadyClock(ticks) +
+           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+               std::chrono::nanoseconds(s.sleep_offset_ns));
+    } else if (age_ns >= 0 && age_ns <= 100'000'000LL) {
+      s.wgc_baseline_lag_ns += (age_ns - s.wgc_baseline_lag_ns) / 16;
+    }
+    s.present_ts = ts;
+    s.have_present_ts = true;
+    content_ts = ts;
+  } else if (s.have_present_ts) {
+    content_ts = s.present_ts;
+  } else {
+    content_ts = std::chrono::steady_clock::now();
+    is_synthetic_seed = true;
+  }
 
   ABI::Windows::Graphics::SizeInt32 content{};
   hr = frame->get_ContentSize(&content);
@@ -296,6 +341,7 @@ WgcWindowSource::FrameResult WgcWindowSource::TryGetFrame(CapturedVideoFrame* ou
     const size_t needed = static_cast<size_t>(out->stride) * height;
     if (out->data.size() != needed) out->data.resize(needed);
     out->timestamp = content_ts;
+    out->is_synthetic_seed = is_synthetic_seed;
     out->source_lost = false;
     ok = ConvertToBgra8(static_cast<const uint8_t*>(mapped.pData),
                         mapped.RowPitch,

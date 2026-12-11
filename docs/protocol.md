@@ -87,6 +87,7 @@ Before sending `CONNECT`/`LAUNCH`, `CastChannel::AuthenticateDevice()` (`core/sr
         "channels": 2,
         "samplingRate": 48000,
         "targetDelay": 200,
+        "rtpExtensions": ["adaptive_playout_delay"],
         "aesKey": "<32-hex>",
         "aesIvMask": "<32-hex>"
       },
@@ -102,6 +103,7 @@ Before sending `CONNECT`/`LAUNCH`, `CastChannel::AuthenticateDevice()` (`core/sr
         "timeBase": "1/90000",
         "maxFrameRate": "60/1",
         "targetDelay": 200,
+        "rtpExtensions": ["adaptive_playout_delay"],
         "profile": "high",
         "level": "4.2",
         "resolutions": [{ "width": 1920, "height": 1080 }],
@@ -153,13 +155,14 @@ Before sending `CONNECT`/`LAUNCH`, `CastChannel::AuthenticateDevice()` (`core/sr
 - **PT 201 (`RR`):** Computes RFC 3550 RTT from `LSR`/`DLSR` (clamped at **3000 ms**) and converts 90 kHz interarrival jitter to milliseconds via `(jitter + 45) / 90`.
 - **PT 202 (`SDES`):** Skipped.
 - **PT 206 (`PSFB`, FMT 1 `PLI`):** Triggers an immediate IDR keyframe request (`RequestKeyframe()`).
-- **PT 204 (`APP`) / PT 206 (`PSFB`) `'CAST'` (`0x43415354`):** Extracts 8-bit expanded `checkpoint_frame_id`, receiver `playout_delay_ms`, `0..255` selective NACK entries (including `0xFFFF` full-frame NACK), and optional `'CST2'` (`0x43535432`) ACK bitvectors (`2..254` octets encoding `checkpoint + 2 + oct*8 + bit`).
+- **PT 204 (`APP`):** Explicitly skipped (not treated as Cast feedback or PLI).
+- **PT 206 (`PSFB`, FMT 15) `'CAST'` (`0x43415354`) / `'CST2'` (`0x43535432`):** Parses per-stream blocks into `cast_blocks` (preserving scalar fields for backward compatibility), extracting 8-bit expanded `checkpoint_frame_id`, receiver `playout_delay_ms`, `0..255` selective NACK entries (including `0xFFFF` full-frame NACK), and optional `'CST2'` ACK bitvectors (`feedback_count` + `2..254` octets encoding `checkpoint + 2 + oct*8 + bit`) for selective cache eviction.
 - **PT 207 (`XR`, BT 4):** Receiver Reference Time report block parsed for feedback metrics.
 
 ### Transport Pacing & Retransmission (`cast_transport.cc`)
-- **Socket tuning:** `IP_TOS = 0x28` (DSCP AF41), `SO_SNDBUF = 4 MB`, `SO_RCVBUF = 2 MB`.
-- **Pacing:** Token bucket releasing **10 packets per 2 ms** interval.
-- **Sender Reports (`SR`):** Sent at most every **40 ms** per active stream.
+- **Socket tuning:** `IP_TOS = 0x88` (DSCP AF41), `SO_SNDBUF = 4 MB`, `SO_RCVBUF = 2 MB`.
+- **Pacing:** Token bucket releasing **10 packets per 2 ms** interval for video bursts; audio RTP (`PT 127`) bypasses pacing for real-time priority, and `send_mutex_` is released across pacing waits.
+- **Sender Reports (`SR`):** Emitted immediately on Frame 0 per SSRC and every **500 ms** thereafter using a session-anchored monotonic `NtpAnchor` (`steady_clock` offset from startup wall clock); includes retransmitted packets/octets per RFC 3550 6.4.1.
 - **Retransmission cache:** Retains **30** video frames and **50** audio frames; rejects stale erasures via `SafeCacheEraseLimit` (frames >32 ahead of checkpoint are ignored) and deduplicates repeated NACKs within **80 ms**.
 
 ### Playout Delay Adaptation (`adaptive_controller.cc`)

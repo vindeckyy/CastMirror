@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <vector>
 
 namespace castcore {
 
@@ -83,31 +84,60 @@ class AudioRateTracker {
       }
     }
 
-    // Least squares over the window, with time relative to the first sample so
-    // the sums stay well inside double precision.
-    const double n = static_cast<double>(samples_.size());
-    const double t0 = static_cast<double>(samples_.front().t_ns);
+    // Sub-250 ms outlier trimming: isolate 60..249 ms xruns or prefill drain
+    // shifts via arrival-time residual against nominal sample duration while
+    // tolerating large PipeWire quantums (whose du matches dt).
+    std::vector<int64_t> dts;
+    dts.reserve(samples_.size() - 1);
+    for (size_t i = 1; i < samples_.size(); ++i) {
+      dts.push_back(samples_[i].t_ns - samples_[i - 1].t_ns);
+    }
+    const size_t mid = dts.size() / 2;
+    std::nth_element(dts.begin(), dts.begin() + static_cast<std::ptrdiff_t>(mid), dts.end());
+    const int64_t dt_med = std::max<int64_t>(0, dts[mid]);
+    const int64_t residual_threshold_ns = std::max<int64_t>(40000000LL, (dt_med * 3) / 2);
+
+    size_t start_idx = 0;
+    for (size_t i = 1; i < samples_.size(); ++i) {
+      const int64_t dt_i = samples_[i].t_ns - samples_[i - 1].t_ns;
+      const int64_t du_i = samples_[i].units - samples_[i - 1].units;
+      const double expected_dt_ns =
+          (static_cast<double>(du_i) * 1e9) / static_cast<double>(nominal_units_per_second);
+      const double residual_ns = std::abs(static_cast<double>(dt_i) - expected_dt_ns);
+      if (residual_ns > static_cast<double>(residual_threshold_ns)) {
+        start_idx = i;
+      }
+    }
+
+    if (samples_.size() - start_idx < kMinSamples) return false;
+    if (samples_.back().t_ns - samples_[start_idx].t_ns < kMinSpanNs) return false;
+
+    // Reverse OLS over [start_idx, end): cumulative_units (u) is exact sample
+    // count while t_ns carries callback jitter, avoiding attenuation bias on
+    // short 3 s windows.
+    const double n = static_cast<double>(samples_.size() - start_idx);
+    const double t0 = static_cast<double>(samples_[start_idx].t_ns);
+    const double u0 = static_cast<double>(samples_[start_idx].units);
     double mean_t = 0.0;
-    double mean_units = 0.0;
-    for (const auto& s : samples_) {
-      mean_t += static_cast<double>(s.t_ns) - t0;
-      mean_units += static_cast<double>(s.units);
+    double mean_u = 0.0;
+    for (size_t i = start_idx; i < samples_.size(); ++i) {
+      mean_t += static_cast<double>(samples_[i].t_ns) - t0;
+      mean_u += static_cast<double>(samples_[i].units) - u0;
     }
     mean_t /= n;
-    mean_units /= n;
+    mean_u /= n;
 
-    double sxx = 0.0;
-    double sxy = 0.0;
-    for (const auto& s : samples_) {
-      const double dt = (static_cast<double>(s.t_ns) - t0) - mean_t;
-      const double du = static_cast<double>(s.units) - mean_units;
-      sxx += dt * dt;
-      sxy += dt * du;
+    double s_uu = 0.0;
+    double s_ut = 0.0;
+    for (size_t i = start_idx; i < samples_.size(); ++i) {
+      const double dt = (static_cast<double>(samples_[i].t_ns) - t0) - mean_t;
+      const double du = (static_cast<double>(samples_[i].units) - u0) - mean_u;
+      s_uu += du * du;
+      s_ut += du * dt;
     }
-    if (sxx <= 0.0) return false;
+    if (!(s_ut > 0.0) || !(s_uu > 0.0)) return false;
 
-    const double units_per_ns = sxy / sxx;
-    if (!(units_per_ns > 0.0)) return false;
+    const double units_per_ns = s_uu / s_ut;
     const double measured_rate = units_per_ns * 1e9;
     *out_ppm = (measured_rate / static_cast<double>(nominal_units_per_second) - 1.0) * 1e6;
     return true;
@@ -125,14 +155,10 @@ class AudioRateTracker {
   static constexpr int64_t kMinSpanNs = 3000000000;  // 3 s to fit
   static constexpr int64_t kGapNs = 1000000000;  // 1 s gap resets
   static constexpr int64_t kStaleNs = 500000000;  // 0.5 s without data
-  // Three push slots. The fit is cumulative units against arrival time, so a
-  // delivery stall of duration D biases the slope by ~1.5*D/span: at 250 ms
-  // even a short window reported a rate thousands of ppm off, far past the
-  // caller's clamp, and the caller then applied that error for the rest of the
-  // window. A tighter threshold is the only way to bound D without depending on
-  // the span, because the window's own slot spacing (50 ms, or 100 ms where the
-  // tail refresh swallows a slot) already fills a fraction of a short window.
-  static constexpr int64_t kMaxSampleGapNs = 150000000;  // 0.15 s stall
+  // Tolerates PipeWire quantums up to 8192 samples (170.67 ms at 48 kHz) and
+  // normal callback jitter while still discarding >= 250 ms delivery stalls;
+  // sub-250 ms xruns are isolated via timing-residual slicing above.
+  static constexpr int64_t kMaxSampleGapNs = 250000000;  // 0.25 s stall
   static constexpr size_t kMaxSamples = 512;  // 25.6 s at 20 Hz
   static constexpr size_t kMinSamples = 16;
 

@@ -14,6 +14,29 @@ namespace castcore {
 
 enum class LogLevel { kDebug = 0, kInfo = 1, kWarn = 2, kError = 3, kFatal = 4 };
 
+struct AvSyncTrace {
+  std::string stream;  // "a" or "v"
+  uint32_t frame_id = 0;
+  int64_t capture_steady_us = 0;
+  int64_t raw_source_ts_us = 0;
+  int64_t enc_in_us = 0;
+  int64_t enc_out_capture_us = 0;
+  uint32_t rtp_ts = 0;
+  int64_t send_steady_us = 0;
+  int64_t sr_ntp_unix_us = 0;
+  uint32_t sr_rtp = 0;
+  int64_t implied_origin_ntp_us = 0;
+};
+
+struct AvSyncWindow {
+  int64_t av_capture_offset_us = 0;
+  int64_t av_sr_origin_skew_us = 0;
+  int64_t audio_rtp_step_error_ticks = 0;
+  int64_t wasapi_qpc_mismatch_us = 0;
+  int64_t pa_signed_latency_us = 0;
+  double rate_ppm = 0.0;
+};
+
 class Logger {
  public:
   using LogCallback = std::function<void(LogLevel level, const std::string& message)>;
@@ -42,6 +65,8 @@ class Logger {
                      uint32_t nack_count);
   void LogBreadcrumbEx(uint32_t frame_id, int64_t encode_ms, uint32_t udp_bytes, double rtt_ms,
                        uint32_t nack_count, const std::string& pipeline, const std::string& stage);
+  void LogAvSyncTrace(const AvSyncTrace& trace);
+  void LogAvSyncWindow(const AvSyncWindow& window);
 
   void Log(LogLevel level, const char* file, int line, const std::string& message);
 
@@ -60,6 +85,9 @@ class Logger {
   // Guards the sinks, their paths and the rotation counters. Held only for the
   // stream insertions, never for formatting or redaction.
   mutable std::mutex sink_mutex_;
+  // Guards the JSON sidecar stream, path and rotation counter separately from
+  // sink_mutex_ so verbose JSON writes never block on console/file log I/O.
+  mutable std::mutex json_mutex_;
   std::ofstream file_stream_;
   std::ofstream session_stream_;
   std::string main_log_path_;
@@ -77,6 +105,7 @@ class Logger {
 
   void RotateMainLogIfNeededLocked();
   void RotateJsonLogIfNeededLocked();
+  void OpenJsonStreamLocked(const std::string& file_path);
   std::string RedactIpAddresses(const std::string& input) const;
   bool ShouldEmitJson() const;
 };

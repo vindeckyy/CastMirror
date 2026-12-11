@@ -116,6 +116,8 @@ class WasapiAudioCapture : public IAudioCapture {
   bool IsCapturing() const override;
   void SetHostSilence(bool silence) override;
   void SetTargetProcess(uint32_t pid) override { target_pid_ = pid; }
+  void SetAudioSyncOffsetMs(int offset_ms) override;
+  void SetCompensateHostSinkLatency(bool compensate) override;
   void SetAudioCallback(AudioCallback callback) override;
 
  private:
@@ -127,13 +129,18 @@ class WasapiAudioCapture : public IAudioCapture {
   // Per-application capture through the Windows 10 2004+ "process loopback" virtual
   // device. Fails, and the caller falls back to nothing, on older Windows.
   bool InitProcessLoopback();
+  void EnsureDeviceNotifierOnThread();
   void CleanupOnThread();
   // Resample/downmix one packet of device-format audio into pending_ (S16
   // stereo at output_rate_) and flush complete 10 ms frames to the callback.
   // buffer_ts is the QPC-based time at which this packet was rendered, mapped
-  // onto the steady_clock timeline.
+  // onto the steady_clock timeline (with optional sink/sync offset applied).
   void ConvertAndEmit(const BYTE* data, UINT32 frames, bool silent,
-                      std::chrono::steady_clock::time_point buffer_ts);
+                      std::chrono::steady_clock::time_point buffer_ts,
+                      std::chrono::steady_clock::time_point raw_buffer_ts, bool has_valid_qpc,
+                      bool discontinuity);
+  void AnchorOrSteerPendingStart(std::chrono::steady_clock::time_point implied_start,
+                                 bool has_valid_qpc, bool discontinuity);
   // One source sample as a float in [-1, 1], for any supported device format.
   float ReadSample(const BYTE* data, size_t index) const;
   // Re-opens the loopback stream on the current default endpoint after the
@@ -142,7 +149,8 @@ class WasapiAudioCapture : public IAudioCapture {
   // no endpoint could be opened within the retry budget.
   bool RestartOnThread();
   void ReleaseStreamOnThread();
-  void EmitSilenceFrames(int samples, std::chrono::steady_clock::time_point ts);
+  void EmitSilenceFrames(int samples, std::chrono::steady_clock::time_point buffer_ts,
+                         bool has_valid_qpc, bool discontinuity);
   void FlushPending();
   // Samples per channel in one emitted frame (10 ms at output_rate_) and that
   // frame's exact wall-clock duration (sample count over rate, no integer
@@ -163,6 +171,10 @@ class WasapiAudioCapture : public IAudioCapture {
 #endif
 
   uint32_t target_pid_ = 0;  // 0 = whole system
+  std::atomic<bool> has_sync_offset_override_{false};
+  std::atomic<int> audio_sync_offset_ms_{0};
+  std::atomic<bool> has_compensate_override_{false};
+  std::atomic<bool> compensate_host_sink_latency_{false};
   int output_rate_ = 48000;
   int output_channels_ = 2;
   std::atomic<bool> running_{false};
@@ -200,6 +212,14 @@ class WasapiAudioCapture : public IAudioCapture {
   // Capture time of the first sample currently in pending_.
   std::chrono::steady_clock::time_point pending_start_ts_{};
   bool pending_has_start_ = false;
+  std::chrono::steady_clock::time_point last_emitted_ts_{};
+  bool has_emitted_ts_ = false;
+  std::chrono::steady_clock::time_point last_packet_wall_ts_{};
+  int64_t observed_period_us_ = 10000;
+  int64_t stream_latency_us_ = 0;
+  double raw_buffer_age_us_ema_ = 0.0;
+  bool have_buffer_age_ema_ = false;
+  int64_t silent_acc_ = 0;
   float peak_window_ = 0.0f;
   double age_sum_ms_ = 0.0;
   int age_samples_ = 0;

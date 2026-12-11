@@ -133,9 +133,9 @@ TEST(FramePacerTest, ReSendBorrowsTheSameBufferAndKeepsTimeForward) {
   const auto late_ts = late.frame->timestamp;
   EXPECT_EQ(late_ts, t0 + ms(80));
 
-  // Re-sending must not stamp the already-passed tick deadline: that would move
-  // the video timeline backwards relative to the frame just emitted.
-  auto resend = pacer.Tick(t0 + ms(80));
+  // The next scheduled tick after the catch-up snap must re-send on cadence
+  // without copying the pixel buffer and keep moving time forward.
+  auto resend = pacer.Tick(t0 + ms(80) + std::chrono::milliseconds(34));
   ASSERT_TRUE(resend.emit);
   EXPECT_FALSE(resend.fresh);
   EXPECT_GT(resend.frame->timestamp, late_ts);
@@ -437,4 +437,164 @@ TEST(FramePacerTest, DefaultConstructedPacerHandlesZeroTimestampSafely) {
   auto d = pacer.Tick(now);
   ASSERT_TRUE(d.emit);
   EXPECT_EQ(d.frame->timestamp, now);
+}
+
+TEST(FramePacerTest, SixtyFpsLagSpikeSlewsBackInsteadOfLatching) {
+  constexpr us kInterval = us(16666);
+
+  // Part A: real stream starts at L_min = 0, then DWM lag jumps to 24 ms
+  // (> 16.67 ms), causing a backward raw timestamp jump on frame 1.
+  {
+    FramePacer pacer;
+    pacer.SetTargetFps(60);
+    const auto t0 = T0();
+    pacer.Reset(t0);
+
+    auto now = t0;
+    pacer.Submit(MakeFrame(now), 0, 0);
+    auto d0 = pacer.Tick(now);
+    ASSERT_TRUE(d0.emit);
+    ASSERT_TRUE(d0.fresh);
+    auto prev_out = d0.frame->timestamp;
+
+    us residual = us::max();
+    for (int i = 1; i <= 10; ++i) {
+      now += kInterval;
+      const auto source_ts = now - ms(24);
+      if (i == 1) {
+        EXPECT_LT(source_ts, prev_out) << "24 ms spike at 60 fps must step raw ts backwards";
+      }
+      pacer.Submit(MakeFrame(source_ts), 0, 0);
+      auto d = pacer.Tick(now);
+      ASSERT_TRUE(d.emit) << "frame " << i;
+      ASSERT_TRUE(d.fresh) << "frame " << i;
+      EXPECT_GT(d.frame->timestamp, prev_out) << "output timestamp must stay monotonic";
+      prev_out = d.frame->timestamp;
+      residual = std::chrono::duration_cast<us>(d.frame->timestamp - source_ts);
+    }
+    EXPECT_LE(residual, ms(2)) << "pacer stayed latched at L_min=0 instead of slewing back";
+    EXPECT_GE(residual, us(0));
+  }
+
+  // Part B: synthetic seed frames at startup followed by real frames at 24 ms lag
+  // must also slew cleanly onto t - 24 ms within 10 frames.
+  {
+    FramePacer pacer;
+    pacer.SetTargetFps(60);
+    const auto t0 = T0();
+    pacer.Reset(t0);
+
+    auto now = t0;
+    Clock::time_point prev_out{};
+    for (int i = 0; i < 3; ++i) {
+      CapturedVideoFrame seed = MakeFrame(now);
+      seed.is_synthetic_seed = true;
+      pacer.Submit(std::move(seed), 0, 0);
+      auto d = pacer.Tick(now);
+      ASSERT_TRUE(d.emit);
+      prev_out = d.frame->timestamp;
+      now += kInterval;
+    }
+
+    us residual = us::max();
+    for (int i = 0; i < 10; ++i) {
+      const auto source_ts = now - ms(24);
+      pacer.Submit(MakeFrame(source_ts), 0, 0);
+      auto d = pacer.Tick(now);
+      ASSERT_TRUE(d.emit);
+      ASSERT_TRUE(d.fresh);
+      EXPECT_GT(d.frame->timestamp, prev_out);
+      prev_out = d.frame->timestamp;
+      residual = std::chrono::duration_cast<us>(d.frame->timestamp - source_ts);
+      now += kInterval;
+    }
+    EXPECT_LE(residual, ms(2)) << "synthetic startup seed permanently latched the pacer";
+    EXPECT_GE(residual, us(0));
+  }
+}
+
+TEST(FramePacerTest, MicroStallDoesNotRatchetSubMsTicks) {
+  constexpr us kInterval = us(16666);
+  FramePacer pacer;
+  pacer.SetTargetFps(60);
+  const auto t0 = T0();
+  pacer.Reset(t0);
+  pacer.Submit(MakeFrame(t0), 0, 0);
+  ASSERT_TRUE(pacer.Tick(t0).emit);
+
+  // 35 ms micro-stall (> 1 interval, < old 4 * interval catch-up threshold):
+  // emits once at stall recovery, then back-to-back < interval ticks emit 0.
+  const auto stall1 = t0 + ms(35);
+  auto d1 = pacer.Tick(stall1);
+  ASSERT_TRUE(d1.emit);
+  EXPECT_EQ(d1.frame->timestamp, stall1);
+  EXPECT_FALSE(pacer.Tick(stall1 + us(100)).emit);
+  EXPECT_FALSE(pacer.Tick(stall1 + ms(5)).emit);
+  EXPECT_FALSE(pacer.Tick(stall1 + ms(16)).emit);
+
+  // 55 ms micro-stall from stall1: same single-jump recovery, 0 sub-ms duplicates,
+  // and 0 ms ratchet on the next full interval tick.
+  const auto stall2 = stall1 + ms(55);
+  auto d2 = pacer.Tick(stall2);
+  ASSERT_TRUE(d2.emit);
+  EXPECT_EQ(d2.frame->timestamp, stall2);
+  EXPECT_FALSE(pacer.Tick(stall2 + us(250)).emit);
+  EXPECT_FALSE(pacer.Tick(stall2 + ms(8)).emit);
+  EXPECT_FALSE(pacer.Tick(stall2 + ms(16)).emit);
+
+  auto d3 = pacer.Tick(stall2 + kInterval);
+  ASSERT_TRUE(d3.emit);
+  EXPECT_EQ(d3.frame->timestamp, stall2 + kInterval);
+}
+
+TEST(FramePacerTest, CursorOnlyFrozenPresentAdvancesAtWallRate) {
+  constexpr us kInterval = us(16666);
+  FramePacer pacer;
+  pacer.SetTargetFps(60);
+  const auto t0 = T0();
+  pacer.Reset(t0);
+
+  const auto frozen_ts = t0 - ms(24);
+  auto now = t0;
+  pacer.Submit(MakeFrame(frozen_ts), 1, 2);
+  auto d0 = pacer.Tick(now);
+  ASSERT_TRUE(d0.emit);
+  ASSERT_TRUE(d0.fresh);
+  EXPECT_EQ(d0.frame->timestamp, frozen_ts);
+
+  // Cursor-only updates keep fresh == true with identical raw timestamp:
+  // timestamps must advance at full wall rate instead of stalling or slewing.
+  auto prev_ts = d0.frame->timestamp;
+  for (int i = 1; i <= 5; ++i) {
+    now += kInterval;
+    pacer.Submit(MakeFrame(frozen_ts), 10 + i, 20 + i);
+    auto d = pacer.Tick(now);
+    ASSERT_TRUE(d.emit);
+    ASSERT_TRUE(d.fresh);
+    EXPECT_EQ(d.crop_x, 10 + i);
+    EXPECT_EQ(d.crop_y, 20 + i);
+    EXPECT_EQ(d.frame->timestamp - prev_ts, kInterval);
+    prev_ts = d.frame->timestamp;
+  }
+
+  // Once the source actually presents an advancing timestamp that sits behind
+  // last_emit_ts_, the pacer enters slew recovery (half elapsed wall time) and
+  // converges back onto the source timeline.
+  now += kInterval;
+  const auto lag45_ts1 = now - ms(45);
+  ASSERT_NE(lag45_ts1, frozen_ts);
+  ASSERT_LT(lag45_ts1, prev_ts);
+  pacer.Submit(MakeFrame(lag45_ts1), 0, 0);
+  auto slew = pacer.Tick(now);
+  ASSERT_TRUE(slew.emit);
+  ASSERT_TRUE(slew.fresh);
+  EXPECT_EQ(slew.frame->timestamp - prev_ts, kInterval / 2);
+
+  now += kInterval;
+  const auto lag45_ts2 = now - ms(45);
+  pacer.Submit(MakeFrame(lag45_ts2), 0, 0);
+  auto converged = pacer.Tick(now);
+  ASSERT_TRUE(converged.emit);
+  ASSERT_TRUE(converged.fresh);
+  EXPECT_EQ(converged.frame->timestamp, lag45_ts2);
 }

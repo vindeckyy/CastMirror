@@ -386,3 +386,234 @@ TEST(RtcpParserTest, ExpandsFrameIdNearUint32MaxWithoutOverflow) {
   ASSERT_TRUE(RtcpParser::ParseCompoundPacket(rtcp.data(), rtcp.size(), last_by_ssrc, fb));
   EXPECT_EQ(fb.checkpoint_frame_id, 0xFFFFFFFDu);
 }
+
+TEST(RtcpParserTest, CompoundPacketPreservesBothAudioAndVideoCastBlocks) {
+  // Block 0: audio SSRC 1, checkpoint 42, 0 loss fields, delay 180 ms (20 bytes).
+  std::vector<uint8_t> audio_cast(20, 0);
+  audio_cast[0] = 0x8F;
+  audio_cast[1] = 206;
+  audio_cast[2] = 0x00;
+  audio_cast[3] = 0x04;
+  WriteBe32(audio_cast, 4, 10001);
+  WriteBe32(audio_cast, 8, 1);
+  audio_cast[12] = 'C';
+  audio_cast[13] = 'A';
+  audio_cast[14] = 'S';
+  audio_cast[15] = 'T';
+  audio_cast[16] = 42;
+  audio_cast[17] = 0;
+  audio_cast[18] = 0x00;
+  audio_cast[19] = 180;
+
+  // Block 1: video SSRC 2, checkpoint 17, 1 loss field, delay 250 ms (24 bytes).
+  std::vector<uint8_t> video_cast(24, 0);
+  video_cast[0] = 0x8F;
+  video_cast[1] = 206;
+  video_cast[2] = 0x00;
+  video_cast[3] = 0x05;
+  WriteBe32(video_cast, 4, 10002);
+  WriteBe32(video_cast, 8, 2);
+  video_cast[12] = 'C';
+  video_cast[13] = 'A';
+  video_cast[14] = 'S';
+  video_cast[15] = 'T';
+  video_cast[16] = 17;
+  video_cast[17] = 1;
+  video_cast[18] = 0x00;
+  video_cast[19] = 250;
+  video_cast[20] = 18;  // NACK frame 18, packet 4
+  video_cast[21] = 0x00;
+  video_cast[22] = 0x04;
+  video_cast[23] = 0x00;
+
+  std::vector<uint8_t> compound = audio_cast;
+  compound.insert(compound.end(), video_cast.begin(), video_cast.end());
+
+  std::map<uint32_t, uint32_t> last_by_ssrc;
+  last_by_ssrc[1] = 45;
+  last_by_ssrc[2] = 20;
+
+  RtcpFeedback fb;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(compound.data(), compound.size(), last_by_ssrc, fb));
+  ASSERT_EQ(fb.cast_blocks.size(), 2u);
+
+  EXPECT_EQ(fb.cast_blocks[0].sender_ssrc, 1u);
+  EXPECT_EQ(fb.cast_blocks[0].checkpoint_frame_id, 42u);
+  EXPECT_TRUE(fb.cast_blocks[0].has_playout_delay);
+  EXPECT_EQ(fb.cast_blocks[0].current_playout_delay_ms, 180);
+
+  EXPECT_EQ(fb.cast_blocks[1].sender_ssrc, 2u);
+  EXPECT_EQ(fb.cast_blocks[1].checkpoint_frame_id, 17u);
+  EXPECT_TRUE(fb.cast_blocks[1].has_playout_delay);
+  EXPECT_EQ(fb.cast_blocks[1].current_playout_delay_ms, 250);
+
+  ASSERT_EQ(fb.nacks.size(), 1u);
+  EXPECT_EQ(fb.nacks[0].ssrc, 2u);
+  EXPECT_EQ(fb.nacks[0].frame_id, 18u);
+  EXPECT_EQ(fb.nacks[0].packet_id, 4u);
+}
+
+TEST(RtcpParserTest, ParsesCst2AckBitvectorInsidePt206AndSkipsPt204) {
+  std::map<uint32_t, uint32_t> last_by_ssrc;
+  last_by_ssrc[2] = 130;
+
+  // Valid PT 206 CAST + 1 loss field + 'CST2' 2-byte ACK bitvector (32 bytes).
+  std::vector<uint8_t> pkt(32, 0);
+  pkt[0] = 0x8F;
+  pkt[1] = 206;
+  pkt[2] = 0x00;
+  pkt[3] = 0x07;  // 8 words -> 32 bytes
+  WriteBe32(pkt, 4, 10002);
+  WriteBe32(pkt, 8, 2);
+  pkt[12] = 'C';
+  pkt[13] = 'A';
+  pkt[14] = 'S';
+  pkt[15] = 'T';
+  pkt[16] = 10;  // checkpoint_fid
+  pkt[17] = 1;  // 1 loss field
+  pkt[18] = 0x00;
+  pkt[19] = 200;
+  pkt[20] = 11;  // frame 11, pid 2, bv 0x01 -> pid 2 and 3
+  pkt[21] = 0x00;
+  pkt[22] = 0x02;
+  pkt[23] = 0x01;
+  pkt[24] = 'C';
+  pkt[25] = 'S';
+  pkt[26] = 'T';
+  pkt[27] = '2';
+  pkt[28] = 1;  // feedback_count
+  pkt[29] = 2;  // ack_bitvector_octets
+  pkt[30] = 0x05;  // bits 0, 2 -> frames 12, 14
+  pkt[31] = 0x81;  // bits 0, 7 -> frames 20, 27
+
+  RtcpFeedback fb;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(pkt.data(), pkt.size(), last_by_ssrc, fb));
+  ASSERT_EQ(fb.cast_blocks.size(), 1u);
+  const std::vector<uint32_t> expected_acks = {12u, 14u, 20u, 27u};
+  EXPECT_EQ(fb.cast_blocks[0].acked_frame_ids, expected_acks);
+  ASSERT_EQ(fb.nacks.size(), 2u);
+  EXPECT_EQ(fb.nacks[0].packet_id, 2u);
+  EXPECT_EQ(fb.nacks[1].packet_id, 3u);
+
+  // Valid 4-byte 'CST2' bitvector with 0 loss fields (32 bytes padded).
+  std::vector<uint8_t> pkt4(32, 0);
+  pkt4[0] = 0x8F;
+  pkt4[1] = 206;
+  pkt4[2] = 0x00;
+  pkt4[3] = 0x07;
+  WriteBe32(pkt4, 4, 10002);
+  WriteBe32(pkt4, 8, 2);
+  pkt4[12] = 'C';
+  pkt4[13] = 'A';
+  pkt4[14] = 'S';
+  pkt4[15] = 'T';
+  pkt4[16] = 100;
+  pkt4[17] = 0;
+  pkt4[18] = 0x00;
+  pkt4[19] = 200;
+  pkt4[20] = 'C';
+  pkt4[21] = 'S';
+  pkt4[22] = 'T';
+  pkt4[23] = '2';
+  pkt4[24] = 2;  // feedback_count
+  pkt4[25] = 4;  // ack_bitvector_octets
+  pkt4[27] = 0x01;  // oct 1 bit 0 -> 100 + 2 + 8 = 110
+  pkt4[29] = 0x02;  // oct 3 bit 1 -> 100 + 2 + 24 + 1 = 127
+
+  RtcpFeedback fb4;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(pkt4.data(), pkt4.size(), last_by_ssrc, fb4));
+  ASSERT_EQ(fb4.cast_blocks.size(), 1u);
+  const std::vector<uint32_t> expected_acks4 = {110u, 127u};
+  EXPECT_EQ(fb4.cast_blocks[0].acked_frame_ids, expected_acks4);
+
+  // Malformed/truncated CST2 length bounds must be ignored safely without OOB.
+  for (uint8_t bad_octets : {uint8_t{1}, uint8_t{64}, uint8_t{255}}) {
+    std::vector<uint8_t> bad = pkt;
+    bad[29] = bad_octets;
+    RtcpFeedback fb_bad;
+    ASSERT_TRUE(RtcpParser::ParseCompoundPacket(bad.data(), bad.size(), last_by_ssrc, fb_bad));
+    ASSERT_EQ(fb_bad.cast_blocks.size(), 1u);
+    EXPECT_TRUE(fb_bad.cast_blocks[0].acked_frame_ids.empty());
+  }
+
+  // Truncated CST2 header (< 8 bytes remaining) must not read past block_len.
+  std::vector<uint8_t> trunc = pkt;
+  trunc.resize(28);
+  trunc[3] = 0x06;  // 7 words -> 28 bytes
+  RtcpFeedback fb_trunc;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(trunc.data(), trunc.size(), last_by_ssrc, fb_trunc));
+  ASSERT_EQ(fb_trunc.cast_blocks.size(), 1u);
+  EXPECT_TRUE(fb_trunc.cast_blocks[0].acked_frame_ids.empty());
+
+  // PT 204 carrying 'CAST'/'CST2' payload must still be ignored.
+  std::vector<uint8_t> pt204 = pkt;
+  pt204[1] = 204;
+  RtcpFeedback fb_204;
+  EXPECT_FALSE(RtcpParser::ParseCompoundPacket(pt204.data(), pt204.size(), last_by_ssrc, fb_204));
+  EXPECT_TRUE(fb_204.cast_blocks.empty());
+  EXPECT_TRUE(fb_204.nacks.empty());
+  EXPECT_FALSE(fb_204.picture_loss_indicator);
+}
+
+TEST(RtcpParserTest, ReceiverReportAttributesMultipleReportBlocksBySsrc) {
+  // 56-byte RR: header(4) + sender SSRC(4) + 2 x 24-byte report blocks.
+  std::vector<uint8_t> rr(56, 0);
+  rr[0] = 0x82;  // V=2, RC=2
+  rr[1] = 201;  // PT=201 Receiver Report
+  rr[2] = 0x00;
+  rr[3] = 0x0D;  // length = 13 words -> 56 bytes
+  WriteBe32(rr, 4, 10002);
+
+  // Block 0 (offset 8): audio SSRC 1, loss 26/256, jitter 480.
+  WriteBe32(rr, 8, 1);
+  rr[12] = 26;
+  WriteBe32(rr, 20, 480);
+  WriteBe32(rr, 24, NtpMid32OffsetMs(-200));
+  WriteBe32(rr, 28, 6554);  // 100 ms
+
+  // Block 1 (offset 32): video SSRC 2, loss 5/256, jitter 1800.
+  WriteBe32(rr, 32, 2);
+  rr[36] = 5;
+  WriteBe32(rr, 44, 1800);
+  WriteBe32(rr, 48, NtpMid32OffsetMs(-150));
+  WriteBe32(rr, 52, 3277);  // 50 ms
+
+  RtcpFeedback fb;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(rr.data(), rr.size(), 20, fb));
+  EXPECT_TRUE(fb.has_report_block);
+  EXPECT_EQ(fb.report_ssrc, 1u);
+  EXPECT_EQ(fb.jitter, 480u);
+  EXPECT_DOUBLE_EQ(fb.fraction_lost, 26.0 / 256.0);
+
+  ASSERT_EQ(fb.report_blocks.size(), 2u);
+  EXPECT_EQ(fb.report_blocks[0].ssrc, 1u);
+  EXPECT_EQ(fb.report_blocks[0].jitter, 480u);
+  EXPECT_DOUBLE_EQ(fb.report_blocks[0].fraction_lost, 26.0 / 256.0);
+  EXPECT_TRUE(fb.report_blocks[0].has_rtt);
+  EXPECT_GT(fb.report_blocks[0].rtt_ms, 50.0);
+  EXPECT_LT(fb.report_blocks[0].rtt_ms, 150.0);
+
+  EXPECT_EQ(fb.report_blocks[1].ssrc, 2u);
+  EXPECT_EQ(fb.report_blocks[1].jitter, 1800u);
+  EXPECT_DOUBLE_EQ(fb.report_blocks[1].fraction_lost, 5.0 / 256.0);
+  EXPECT_TRUE(fb.report_blocks[1].has_rtt);
+  EXPECT_GT(fb.report_blocks[1].rtt_ms, 50.0);
+  EXPECT_LT(fb.report_blocks[1].rtt_ms, 150.0);
+
+  // Explicit ntp_mid32_now override computes exact RTT independently of system_clock.
+  WriteBe32(rr, 48, 999u << 16);
+  WriteBe32(rr, 52, 16384u);  // 0.25 s in 1/65536 s units
+  RtcpFeedback fb_ntp;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(rr.data(), rr.size(), 20, 1000u << 16, fb_ntp));
+  ASSERT_EQ(fb_ntp.report_blocks.size(), 2u);
+  EXPECT_TRUE(fb_ntp.report_blocks[1].has_rtt);
+  EXPECT_NEAR(fb_ntp.report_blocks[1].rtt_ms, 750.0, 0.1);
+
+  // Truncated second report block (RC=2, but only 1 complete block fits in 44 bytes).
+  std::vector<uint8_t> rr_trunc = rr;
+  rr_trunc.resize(44);
+  rr_trunc[3] = 0x0A;  // 11 words -> 44 bytes
+  RtcpFeedback fb_trunc;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(rr_trunc.data(), rr_trunc.size(), 20, fb_trunc));
+  EXPECT_EQ(fb_trunc.report_blocks.size(), 1u);
+}

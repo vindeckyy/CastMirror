@@ -2,6 +2,9 @@
 #define CASTCORE_VIDEO_ENCODER_MF_H_
 
 #include "castcore/video_encoder.h"
+#include <chrono>
+#include <cstdint>
+#include <deque>
 
 #if defined(_WIN32)
 #include <mfapi.h>
@@ -63,21 +66,32 @@ class MediaFoundationVideoEncoder : public IVideoEncoder {
   // Refreshes the cached output stream info after configuration or a dynamic
   // type change.
   void RefreshOutputStreamInfo();
-  // Drains the next available output sample into out_encoded_frame. Returns
-  // false when no output was produced (input still being buffered). Only the
-  // first available sample is taken: a low-latency encoder emits at most one
-  // frame per input, and appending several would pack multiple pictures behind
-  // a single RTP timestamp. Anything still queued is picked up next call.
-  bool DrainOutput(EncodedFrame& out_encoded_frame);
+  // Drains the next available output sample into out_encoded_frame and records
+  // its MFT sample timestamp in 100-ns units (-1 if missing or <= 0). Sets
+  // out_need_more_input when the MFT reports MF_E_TRANSFORM_NEED_MORE_INPUT.
+  bool DrainOutput(EncodedFrame& out_encoded_frame, int64_t* out_sample_time_100ns,
+                   bool* out_need_more_input = nullptr);
+  // Drains one output sample and resolves its frame_id, capture_time, and
+  // rtp_timestamp against pending_meta_ (falling back to strict FIFO when the
+  // MFT strips SampleTime).
+  bool DrainAndFinalizeFrame(EncodedFrame& out_encoded_frame, bool want_key_fallback,
+                             std::chrono::steady_clock::time_point fallback_capture_time,
+                             uint32_t fallback_rtp_ts, bool* out_need_more_input = nullptr);
   // Copies one MFT output sample's bytes and clean-point flag into
-  // out_encoded_frame. Does not take ownership of sample.
-  bool CopyOutputSample(IMFSample* sample, EncodedFrame& out_encoded_frame);
+  // out_encoded_frame, optionally recording the sample timestamp in 100-ns
+  // units (-1 if missing or <= 0). Does not take ownership of sample.
+  bool CopyOutputSample(IMFSample* sample, EncodedFrame& out_encoded_frame,
+                        int64_t* out_sample_time_100ns);
   // Asynchronous MFTs (every GPU vendor's hardware encoder) reject
   // ProcessInput/ProcessOutput until unlocked, then drive the caller through
-  // METransformNeedInput/HaveOutput events. PumpEvents() folds pending events
-  // into need_input_/have_output_, waiting up to wait_ms for the first one.
+  // METransformNeedInput/HaveOutput events. PumpEventsUntil() folds pending
+  // events into need_input_/have_output_, waiting up to wait_ms for the
+  // requested readiness condition.
   void EnableAsyncMode();
+  void PumpEventsUntil(int wait_ms, bool wait_for_input, bool wait_for_output);
   void PumpEvents(int wait_ms);
+  void PumpForInput(int wait_ms);
+  void PumpForOutput(int wait_ms);
   // Copies the codec's SPS/PPS from the negotiated output type, so key frames
   // can be made self-describing when the MFT leaves them out of the bitstream.
   void CaptureSequenceHeader();
@@ -123,10 +137,20 @@ class MediaFoundationVideoEncoder : public IVideoEncoder {
   bool have_output_info_ = false;
   bool output_provides_samples_ = false;
 
+  struct PendingFrameMeta {
+    int64_t pts_100ns = 0;  // exact monotonic value assigned to IMFSample::SetSampleTime
+    std::chrono::steady_clock::time_point capture_time{};
+    uint32_t rtp_timestamp = 0;
+    bool requested_key = false;
+  };
+  static constexpr size_t kMaxPendingMeta = 64;
+
   bool async_mft_ = false;
   Microsoft::WRL::ComPtr<IMFMediaEventGenerator> event_gen_;
   int need_input_ = 0;
   int have_output_ = 0;
+  std::deque<PendingFrameMeta> pending_meta_;
+  int64_t last_submitted_100ns_ = 0;
   std::vector<uint8_t> sequence_header_;  // Annex-B SPS+PPS, may be empty
 #endif
 };

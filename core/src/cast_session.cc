@@ -9,9 +9,11 @@
 #include "castcore/video_encoder.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <vector>
 
@@ -236,7 +238,8 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
       QueueCapturedVideoFrame(vf);
     });
 
-    if (!capture->Start(source_, 60)) {
+    const int probe_fps = options_.capture_fps > 0 ? std::min(60, options_.capture_fps) : 60;
+    if (!capture->Start(source_, probe_fps)) {
       if (stop_requested_.load()) {
         Stop();
       } else {
@@ -262,7 +265,7 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
 
     disp_w = probe->first_vf.width;
     disp_h = probe->first_vf.height;
-    disp_fps = 60;
+    disp_fps = probe_fps;
   } else {
     // X11 / Synthetic: geometry is known before start. For a Monitor source
     // we look it up in EnumerateDisplays(); for a Window source we use the
@@ -375,10 +378,6 @@ bool CastSession::Start(const CastDevice& device, int display_id, const SessionO
 
   last_video_send_ms_.store(SteadyNowMs());
   last_audio_send_ms_.store(SteadyNowMs());
-  // A synthetic audio frame continues the capture timeline from the last frame
-  // emitted, so a session that is stopped and started again must not inherit
-  // the previous run's stamp.
-  last_audio_emit_us_.store(0);
   last_session_log_ = std::chrono::steady_clock::now();
   // Clear starting_ before announcing kStreaming so state callbacks calling
   // GetStats() observe the live pipeline rather than the reduced startup view.
@@ -539,19 +538,21 @@ bool CastSession::NegotiateControlPlane() {
   // The number is read on the channel thread, so it is written under cv_mutex_
   // and carried to CreateOfferJson() as a local: a reconnect must not publish a
   // new offer number while the previous ANSWER is still being correlated.
-  int offer_seq_num;
-  {
-    std::lock_guard<std::mutex> lk(cv_mutex_);
-    offer_seq_num_ = reconnecting ? offer_seq_num_ + 1 : 1001;
-    offer_seq_num = offer_seq_num_;
-  }
-  int audio_bps =
-      options_.audio_bitrate_bps > 0 ? static_cast<int>(options_.audio_bitrate_bps) : 192000;
   StreamStats offer_stats;
   {
     std::lock_guard<std::mutex> plock(params_mutex_);
     offer_stats = current_stats_;
   }
+  int offer_seq_num;
+  {
+    std::lock_guard<std::mutex> lk(cv_mutex_);
+    offer_seq_num_ = reconnecting ? offer_seq_num_ + 1 : 1001;
+    offer_seq_num = offer_seq_num_;
+    offered_video_codec_ = video_codec_;
+    offered_target_delay_ms_ = offer_stats.target_delay_ms > 0 ? offer_stats.target_delay_ms : 200;
+  }
+  int audio_bps =
+      options_.audio_bitrate_bps > 0 ? static_cast<int>(options_.audio_bitrate_bps) : 192000;
   int offer_max_kbps = offer_stats.bitrate_kbps;
   if (bitrate_override_kbps_ > 0) {
     const auto caps = CapabilityModel::Evaluate(target_device_);
@@ -590,6 +591,72 @@ bool CastSession::NegotiateControlPlane() {
   }
 }
 
+void CastSession::ResetAvSyncState() {
+  last_audio_emit_us_.store(0);
+  last_audio_capture_us_.store(0);
+  last_video_capture_us_.store(0);
+  recent_audio_lag_us_.store(0);
+  av_offset_sum_us_.store(0);
+  av_offset_count_.store(0);
+  av_offset_prev_us_.store(0);
+  av_offset_have_prev_.store(false);
+  audio_rtp_step_error_ticks_.store(0);
+  last_sr_origin_skew_us_.store(0);
+  have_sr_origin_skew_.store(false);
+  av_sync_offset_ms_.store(0);
+  av_sync_drift_us_per_s_.store(0);
+
+  {
+    std::lock_guard<std::mutex> audio_lock(audio_mutex_);
+    last_audio_rtp_ts_ = 0;
+    have_last_audio_rtp_ts_ = false;
+    last_sent_audio_delay_ms_ = -1;
+    audio_delay_resync_frames_ = 0;
+    audio_delay_resync_until_ = {};
+    audio_delay_heartbeat_counter_ = 0;
+  }
+
+  last_sent_video_delay_ms_ = -1;
+  video_delay_resync_frames_ = 0;
+  video_delay_resync_until_ = {};
+  delay_mismatch_count_ = 0;
+  delay_mismatch_start_ = {};
+  last_delay_mismatch_log_ = {};
+
+  {
+    std::lock_guard<std::mutex> tlock(av_telemetry_mutex_);
+    video_sr_origin_ = SrOriginTracker{};
+    audio_sr_origin_ = SrOriginTracker{};
+    last_video_trace_frame_id_ = 0;
+    last_video_raw_source_us_ = 0;
+    last_video_enc_in_us_ = 0;
+    last_audio_trace_frame_id_ = 0;
+    last_audio_raw_source_us_ = 0;
+    last_audio_enc_in_us_ = 0;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  last_av_window_log_ = now;
+  prev_av_window_time_ = now;
+  prev_sr_window_skew_us_ = 0;
+  have_prev_sr_window_skew_ = false;
+  prev_capture_window_offset_us_ = 0;
+  have_prev_capture_window_offset_ = false;
+  session_log_offset_sum_us_ = 0;
+  session_log_offset_count_ = 0;
+}
+
+void CastSession::EmitTransitionTrace(const char* stream, int64_t capture_steady_us) {
+  if (!Logger::Instance().IsVerboseJsonEnabled()) {
+    return;
+  }
+  AvSyncTrace trace;
+  trace.stream = stream;
+  trace.capture_steady_us = capture_steady_us;
+  trace.send_steady_us = SteadyUs(std::chrono::steady_clock::now());
+  Logger::Instance().LogAvSyncTrace(trace);
+}
+
 bool CastSession::StartStreamingMedia() {
   // Serialised with StopMediaPipeline(): a Stop() from another thread must not
   // tear the pipeline down while it is still being built.
@@ -598,12 +665,18 @@ bool CastSession::StartStreamingMedia() {
   LOG_INFO << "Starting live media capture and encoding pipeline...";
   adaptive_controller_.ResetFeedbackWindow();
   playout_delay_ms_.store(adaptive_controller_.GetPlayoutDelayMs());
+  ResetAvSyncState();
 
   NegotiatedSessionParams params_snapshot;
   {
     std::lock_guard<std::mutex> lk(cv_mutex_);
     params_snapshot = negotiated_params_;
   }
+  video_supports_adaptive_delay_.store(
+      params_snapshot.video_stream.supports_adaptive_playout_delay);
+  audio_supports_adaptive_delay_.store(
+      params_snapshot.has_audio ? params_snapshot.audio_stream.supports_adaptive_playout_delay
+                                : params_snapshot.video_stream.supports_adaptive_playout_delay);
   StreamStats stats_snapshot;
   {
     std::lock_guard<std::mutex> plock(params_mutex_);
@@ -643,28 +716,191 @@ bool CastSession::StartStreamingMedia() {
     }
   });
   transport->SetFeedbackCallback([this, video_ssrc, audio_ssrc](const RtcpFeedback& fb) {
-    const bool from_video_or_platform = fb.sender_ssrc == 0 || fb.sender_ssrc == video_ssrc;
-    if (from_video_or_platform) {
-      // RFC 3550 RR interarrival jitter is in 90 kHz video RTP timestamp units,
-      // while AdaptiveController expects milliseconds.
-      RtcpFeedback adj = fb;
-      if (adj.has_report_block && adj.jitter > 0) {
-        adj.jitter = (adj.jitter + 45u) / 90u;
+    // Select the Receiver Report block matching video_ssrc (never feed 48 kHz
+    // audio RR jitter/loss into the video AdaptiveController). Only fall back to
+    // legacy scalar fields when report_blocks is empty and report_ssrc matches
+    // video_ssrc or is unspecified (0).
+    RtcpFeedback adj;
+    adj.receiver_ssrc = fb.receiver_ssrc;
+    adj.sender_ssrc = video_ssrc;
+    adj.checkpoint_frame_id = fb.checkpoint_frame_id;
+    adj.current_playout_delay_ms = fb.current_playout_delay_ms;
+    adj.has_playout_delay = fb.has_playout_delay;
+
+    bool has_video_rr = false;
+    if (!fb.report_blocks.empty()) {
+      for (const auto& rb : fb.report_blocks) {
+        if (rb.ssrc == video_ssrc) {
+          adj.has_report_block = true;
+          adj.report_ssrc = rb.ssrc;
+          adj.fraction_lost = rb.fraction_lost;
+          adj.jitter = rb.jitter > 0 ? (rb.jitter + 45u) / 90u : 0u;
+          adj.has_rtt = rb.has_rtt;
+          adj.rtt_ms = rb.rtt_ms;
+          has_video_rr = true;
+          break;
+        }
       }
+    } else if (fb.has_report_block && (fb.report_ssrc == video_ssrc || fb.report_ssrc == 0)) {
+      adj.has_report_block = true;
+      adj.report_ssrc = fb.report_ssrc;
+      adj.fraction_lost = fb.fraction_lost;
+      adj.jitter = fb.jitter > 0 ? (fb.jitter + 45u) / 90u : 0u;
+      adj.has_rtt = fb.has_rtt;
+      adj.rtt_ms = fb.rtt_ms;
+      has_video_rr = true;
+    }
+
+    for (const auto& nack : fb.nacks) {
+      if (nack.ssrc == 0 || nack.ssrc == video_ssrc) {
+        adj.nacks.push_back(nack);
+      }
+    }
+
+    bool has_video_cast = false;
+    int rx_delay = 0;
+    bool have_rx_delay = false;
+    if (!fb.cast_blocks.empty()) {
+      for (const auto& cb : fb.cast_blocks) {
+        if (cb.sender_ssrc == 0 || cb.sender_ssrc == video_ssrc) {
+          has_video_cast = true;
+          adj.cast_blocks.push_back(cb);
+          if (!have_rx_delay && cb.has_playout_delay && cb.current_playout_delay_ms > 0) {
+            rx_delay = cb.current_playout_delay_ms;
+            have_rx_delay = true;
+          }
+        }
+      }
+    } else if (fb.has_playout_delay && (fb.sender_ssrc == 0 || fb.sender_ssrc == video_ssrc)) {
+      has_video_cast = true;
+      if (fb.current_playout_delay_ms > 0) {
+        rx_delay = fb.current_playout_delay_ms;
+        have_rx_delay = true;
+      }
+    }
+    if (!have_rx_delay && fb.has_playout_delay && fb.current_playout_delay_ms > 0 &&
+        fb.sender_ssrc == audio_ssrc) {
+      rx_delay = fb.current_playout_delay_ms;
+      have_rx_delay = true;
+    }
+
+    if (fb.picture_loss_indicator &&
+        (fb.sender_ssrc == 0 || fb.sender_ssrc == video_ssrc || has_video_cast || has_video_rr)) {
+      adj.picture_loss_indicator = true;
+    }
+
+    if (has_video_rr || has_video_cast || !adj.nacks.empty() || adj.picture_loss_indicator) {
       adaptive_controller_.OnFeedback(adj);
     }
-    // Both streams use one latched delay. A receiver that asks for a change on
-    // the audio stream must not be ignored, or it plays the two streams at
-    // different buffer depths. This holds on every platform, so it is not
-    // conditional.
-    const bool accepts_delay = from_video_or_platform || fb.sender_ssrc == audio_ssrc;
-    // Cast adaptive-latency extension: the receiver can request a playout
-    // delay. Honour it — the controller value is latched into
-    // playout_delay_ms_ once per adaptation tick and stamped onto every
-    // encoded frame's latency extension, so this is what actually changes the
-    // delay the encoders use.
-    if (accepts_delay && fb.has_playout_delay && fb.current_playout_delay_ms > 0) {
-      adaptive_controller_.SetPlayoutDelayMs(fb.current_playout_delay_ms);
+
+    // Receiver 'CAST' current_playout_delay_ms is telemetry of the receiver's
+    // current buffer depth, not a sender target override. Never overwrite
+    // adaptive_controller_'s target delay from it; log only if a mismatch
+    // persists (e.g. receiver hardware floor).
+    if (have_rx_delay && video_supports_adaptive_delay_.load()) {
+      const int target_delay = adaptive_controller_.GetPlayoutDelayMs();
+      const auto now = std::chrono::steady_clock::now();
+      if (rx_delay != target_delay) {
+        if (delay_mismatch_count_ == 0) {
+          delay_mismatch_start_ = now;
+        }
+        ++delay_mismatch_count_;
+        if (delay_mismatch_count_ >= 10 &&
+            (now - delay_mismatch_start_) >= std::chrono::seconds(5) &&
+            (last_delay_mismatch_log_.time_since_epoch().count() == 0 ||
+             (now - last_delay_mismatch_log_) >= std::chrono::seconds(10))) {
+          last_delay_mismatch_log_ = now;
+          LOG_INFO << "Receiver playout delay mismatch persisted: receiver=" << rx_delay
+                   << " ms, sender_target=" << target_delay << " ms";
+        }
+      } else {
+        delay_mismatch_count_ = 0;
+        delay_mismatch_start_ = {};
+      }
+    }
+  });
+  transport->SetSenderReportCallback([this, video_ssrc, audio_ssrc](uint32_t ssrc,
+                                                                    int64_t sr_ntp_unix_us,
+                                                                    uint32_t sr_rtp,
+                                                                    uint32_t frame_rtp,
+                                                                    int64_t frame_capture_us,
+                                                                    int64_t send_steady_us) {
+    if (!is_streaming_.load() || stop_requested_.load()) {
+      return;
+    }
+    const bool is_video = (ssrc == video_ssrc);
+    const bool is_audio = (enable_audio_ && ssrc == audio_ssrc);
+    if (!is_video && !is_audio) {
+      return;
+    }
+
+    const int64_t timebase = is_video ? 90000LL : 48000LL;
+    int64_t implied_origin_ntp_us = 0;
+    int64_t skew_us = 0;
+    bool have_both_skew = false;
+    uint32_t trace_fid = 0;
+    int64_t trace_raw_source_us = 0;
+    int64_t trace_enc_in_us = 0;
+
+    {
+      std::lock_guard<std::mutex> tlock(av_telemetry_mutex_);
+      SrOriginTracker& tracker = is_video ? video_sr_origin_ : audio_sr_origin_;
+      if (!tracker.initialized) {
+        tracker.initialized = true;
+        tracker.first_sr_rtp = sr_rtp;
+        tracker.prev_sr_rtp = sr_rtp;
+        tracker.accum_rtp_ticks = 0;
+      } else {
+        const int32_t delta_ticks = static_cast<int32_t>(sr_rtp - tracker.prev_sr_rtp);
+        tracker.prev_sr_rtp = sr_rtp;
+        tracker.accum_rtp_ticks += static_cast<int64_t>(delta_ticks);
+      }
+      const int64_t unwrapped_rtp =
+          static_cast<int64_t>(tracker.first_sr_rtp) + tracker.accum_rtp_ticks;
+      const int64_t whole_s = unwrapped_rtp / timebase;
+      const int64_t rem_ticks = unwrapped_rtp % timebase;
+      const int64_t rtp_us = whole_s * 1000000LL + (rem_ticks * 1000000LL) / timebase;
+      implied_origin_ntp_us = sr_ntp_unix_us - rtp_us;
+      tracker.last_implied_origin_ntp_us = implied_origin_ntp_us;
+
+      if (video_sr_origin_.initialized && audio_sr_origin_.initialized) {
+        skew_us = audio_sr_origin_.last_implied_origin_ntp_us -
+                  video_sr_origin_.last_implied_origin_ntp_us;
+        have_both_skew = true;
+      }
+
+      if (is_video) {
+        trace_fid = last_video_trace_frame_id_;
+        trace_raw_source_us = last_video_raw_source_us_;
+        trace_enc_in_us = last_video_enc_in_us_;
+      } else {
+        trace_fid = last_audio_trace_frame_id_;
+        trace_raw_source_us = last_audio_raw_source_us_;
+        trace_enc_in_us = last_audio_enc_in_us_;
+      }
+    }
+
+    if (have_both_skew) {
+      last_sr_origin_skew_us_.store(skew_us);
+      have_sr_origin_skew_.store(true);
+      av_sync_offset_ms_.store(
+          static_cast<int32_t>(std::llround(static_cast<double>(skew_us) / 1000.0)));
+    }
+
+    if (Logger::Instance().IsVerboseJsonEnabled()) {
+      AvSyncTrace trace;
+      trace.stream = is_video ? "v" : "a";
+      trace.frame_id = trace_fid;
+      trace.capture_steady_us = frame_capture_us;
+      trace.raw_source_ts_us = trace_raw_source_us;
+      trace.enc_in_us = trace_enc_in_us;
+      trace.enc_out_capture_us = frame_capture_us;
+      trace.rtp_ts = frame_rtp;
+      trace.send_steady_us = send_steady_us;
+      trace.sr_ntp_unix_us = sr_ntp_unix_us;
+      trace.sr_rtp = sr_rtp;
+      trace.implied_origin_ntp_us = implied_origin_ntp_us;
+      Logger::Instance().LogAvSyncTrace(trace);
     }
   });
 
@@ -708,6 +944,9 @@ bool CastSession::StartStreamingMedia() {
     return false;
   }
   LOG_INFO << "Video encoder: " << video_encoder->EncoderName();
+  const bool is_vaapi_encoder = video_encoder->EncoderName().find("vaapi") != std::string::npos;
+  adaptive_controller_.SetBitrateChangeHysteresis(is_vaapi_encoder ? 20 : 0,
+                                                  is_vaapi_encoder ? 15000 : 0);
 
   // Share a single clock origin between audio and video so RTP timestamps
   // for both streams reference the same absolute time. Without this, each
@@ -715,14 +954,13 @@ bool CastSession::StartStreamingMedia() {
   // and video frames arrive at different times the receiver sees them on
   // different timelines, causing persistent A/V desync.
   //
-  // The origin is latched one second in the past because capture timestamps
+  // The origin is latched six seconds in the past because capture timestamps
   // come from the source (WASAPI QPC position / DXGI LastPresentTime /
-  // PulseAudio's reviewed sink latency) and can predate this call. Encoders
-  // clamp negative offsets to zero, which would shift the first frames of one
-  // stream and break their relative alignment. A second covers Bluetooth-class
-  // sink latency, where the first audio frame's content instant can be several
-  // hundred milliseconds old.
-  auto shared_clock_origin = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+  // PipeWire SPA_META_Header / PulseAudio sink latency) and can predate this
+  // call. Encoders clamp negative offsets to zero, which would shift the first
+  // frames of one stream and break their relative alignment. Six seconds covers
+  // PipeWire's -5 s acceptance window plus Bluetooth/WASAPI buffering.
+  auto shared_clock_origin = std::chrono::steady_clock::now() - std::chrono::seconds(6);
   video_encoder->SetClockOrigin(shared_clock_origin);
   {
     std::lock_guard<std::mutex> elock(video_encoder_mutex_);
@@ -770,22 +1008,29 @@ bool CastSession::StartStreamingMedia() {
         }
       }
       if (!share_no_audio) {
-        audio_capture_ = AudioCaptureFactory::Create();
-        if (audio_capture_) {
-          audio_capture_->SetTargetProcess(target_pid);
-          audio_capture_->SetHostSilence(options_.silence_host_speakers);
-          audio_capture_->SetAudioCallback(
+        const AppConfig cfg = ConfigStore::Instance().Get();
+        std::shared_ptr<IAudioCapture> audio_cap = AudioCaptureFactory::Create();
+        if (audio_cap) {
+          audio_cap->SetTargetProcess(target_pid);
+          audio_cap->SetHostSilence(options_.silence_host_speakers);
+          audio_cap->SetAudioSyncOffsetMs(cfg.audio_sync_offset_ms);
+          audio_cap->SetCompensateHostSinkLatency(cfg.compensate_host_sink_latency);
+          audio_cap->SetAudioCallback(
               [this](const CapturedAudioFrame& af) { ProcessAudioFrame(af); });
         } else if (SyntheticCaptureAllowed()) {
           LOG_WARN << "Audio capture unavailable; using synthetic audio (test mode)";
-          audio_capture_ = AudioCaptureFactory::CreateSynthetic();
-          if (audio_capture_) {
-            audio_capture_->SetAudioCallback(
+          audio_cap = AudioCaptureFactory::CreateSynthetic();
+          if (audio_cap) {
+            audio_cap->SetAudioSyncOffsetMs(cfg.audio_sync_offset_ms);
+            audio_cap->SetCompensateHostSinkLatency(cfg.compensate_host_sink_latency);
+            audio_cap->SetAudioCallback(
                 [this](const CapturedAudioFrame& af) { ProcessAudioFrame(af); });
           }
         } else {
           LOG_WARN << "Audio capture unavailable; continuing with silent audio";
         }
+        std::lock_guard<std::mutex> ptr_lock(pipeline_ptr_mutex_);
+        audio_capture_ = std::move(audio_cap);
       }
     }
   }
@@ -810,20 +1055,27 @@ bool CastSession::StartStreamingMedia() {
   is_streaming_ = true;
   video_encode_thread_ = std::thread(&CastSession::VideoEncodeLoop, this);
 
-  if (enable_audio_ && audio_capture_) {
-    if (!audio_capture_->Start(48000, 2)) {
+  if (enable_audio_) {
+    std::lock_guard<std::mutex> cap_lock(audio_capture_mutex_);
+    auto audio_cap = AudioCapture();
+    if (audio_cap && !audio_cap->Start(48000, 2)) {
       if (SyntheticCaptureAllowed()) {
         LOG_WARN << "Audio capture failed; using synthetic audio (test mode)";
-        audio_capture_ = AudioCaptureFactory::CreateSynthetic();
-        if (audio_capture_) {
-          audio_capture_->SetAudioCallback(
-              [this](const CapturedAudioFrame& af) { ProcessAudioFrame(af); });
-          audio_capture_->Start(48000, 2);
+        const AppConfig cfg = ConfigStore::Instance().Get();
+        std::shared_ptr<IAudioCapture> synth = AudioCaptureFactory::CreateSynthetic();
+        if (synth) {
+          synth->SetAudioSyncOffsetMs(cfg.audio_sync_offset_ms);
+          synth->SetCompensateHostSinkLatency(cfg.compensate_host_sink_latency);
+          synth->SetAudioCallback([this](const CapturedAudioFrame& af) { ProcessAudioFrame(af); });
+          synth->Start(48000, 2);
         }
+        std::lock_guard<std::mutex> ptr_lock(pipeline_ptr_mutex_);
+        audio_capture_ = std::move(synth);
       } else {
         // Keep the picture going. The adaptation loop already sends silence
         // when no audio arrives, so the receiver stays in sync.
         LOG_WARN << "Audio capture could not start; continuing with silent audio";
+        std::lock_guard<std::mutex> ptr_lock(pipeline_ptr_mutex_);
         audio_capture_.reset();
       }
     }
@@ -831,8 +1083,11 @@ bool CastSession::StartStreamingMedia() {
 
   // Always replace the callback. The Wayland pre-OFFER callback captures local
   // size-probe state by reference and must not survive beyond Start().
+  // Also unconditionally push the negotiated framerate (Wayland may already be
+  // capturing from pre-OFFER probing at a different rate, e.g. Cinema 30 fps).
   capture->SetShowCursor(options_.show_cursor);
   capture->SetFrameCallback([this](const CapturedVideoFrame& vf) { QueueCapturedVideoFrame(vf); });
+  capture->SetTargetFps(stats_snapshot.current_framerate);
   if (!capture->IsCapturing() && !capture->Start(source_, stats_snapshot.current_framerate)) {
     if (!SyntheticCaptureAllowed()) {
       // Never stream a generated test pattern to someone's TV as if it were
@@ -1042,16 +1297,17 @@ void CastSession::ProcessVideoFrame(const CapturedVideoFrame& vf) {
     return;
   }
 
-  last_video_capture_us_.store(SteadyUs(vf.timestamp));
-
   EncodedFrame raw_frame;
   int64_t encode_ms = 0;
+  int64_t raw_source_ts_us = SteadyUs(vf.timestamp);
+  int64_t enc_in_us = 0;
   {
     std::lock_guard<std::mutex> elock(video_encoder_mutex_);
     if (!video_encoder_) {
       return;
     }
     auto enc_start = std::chrono::steady_clock::now();
+    enc_in_us = SteadyUs(enc_start);
     bool ok = video_encoder_->Encode(vf, raw_frame);
     auto enc_end = std::chrono::steady_clock::now();
     encode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(enc_end - enc_start).count();
@@ -1059,14 +1315,59 @@ void CastSession::ProcessVideoFrame(const CapturedVideoFrame& vf) {
       return;
     }
   }
+  const int64_t enc_out_us = SteadyUs(raw_frame.capture_time);
+  last_video_capture_us_.store(enc_out_us);
 
-  // Synchronize adaptive playout delay target with video frame emission
-  // Use the latched delay (updated once per adaptation tick) so audio and
-  // video never advertise different latencies during an adaptation step,
-  // which would momentarily desync the two streams.
-  int adapted_delay_ms = playout_delay_ms_.load();
-  if (adapted_delay_ms > 0) {
-    raw_frame.playout_delay = std::chrono::milliseconds(adapted_delay_ms);
+  // Synchronize adaptive playout delay target with video frame emission.
+  // Emit 0x0402 only when negotiated and only on delay changes, during the
+  // 5-frame / 500 ms confirmation window after a change, or on keyframes.
+  const int adapted_delay_ms = playout_delay_ms_.load();
+  if (!video_supports_adaptive_delay_.load() || adapted_delay_ms <= 0) {
+    raw_frame.playout_delay = std::chrono::milliseconds(0);
+  } else {
+    const auto now = std::chrono::steady_clock::now();
+    const bool delay_changed = (adapted_delay_ms != last_sent_video_delay_ms_);
+    if (delay_changed) {
+      last_sent_video_delay_ms_ = adapted_delay_ms;
+      video_delay_resync_frames_ = 5;
+      video_delay_resync_until_ = now + std::chrono::milliseconds(500);
+    }
+    if (video_delay_resync_frames_ > 0 && now > video_delay_resync_until_) {
+      video_delay_resync_frames_ = 0;
+    }
+    const bool in_resync_window =
+        video_delay_resync_frames_ > 0 && now <= video_delay_resync_until_;
+    const bool is_key = (raw_frame.dependency == FrameDependency::kKeyFrame);
+    if (delay_changed || in_resync_window || is_key) {
+      raw_frame.playout_delay = std::chrono::milliseconds(adapted_delay_ms);
+      if (video_delay_resync_frames_ > 0) {
+        --video_delay_resync_frames_;
+      }
+    } else {
+      raw_frame.playout_delay = std::chrono::milliseconds(0);
+    }
+  }
+
+  const bool verbose_json = Logger::Instance().IsVerboseJsonEnabled();
+  if (verbose_json) {
+    {
+      std::lock_guard<std::mutex> tlock(av_telemetry_mutex_);
+      last_video_trace_frame_id_ = raw_frame.frame_id;
+      last_video_raw_source_us_ = raw_source_ts_us;
+      last_video_enc_in_us_ = enc_in_us;
+    }
+    if (raw_frame.dependency == FrameDependency::kKeyFrame) {
+      AvSyncTrace trace;
+      trace.stream = "v";
+      trace.frame_id = raw_frame.frame_id;
+      trace.capture_steady_us = enc_out_us;
+      trace.raw_source_ts_us = raw_source_ts_us;
+      trace.enc_in_us = enc_in_us;
+      trace.enc_out_capture_us = enc_out_us;
+      trace.rtp_ts = raw_frame.rtp_timestamp;
+      trace.send_steady_us = SteadyUs(std::chrono::steady_clock::now());
+      Logger::Instance().LogAvSyncTrace(trace);
+    }
   }
 
   std::vector<uint8_t> encrypted_payload = crypto->Encrypt(raw_frame.frame_id, raw_frame.data);
@@ -1087,7 +1388,7 @@ void CastSession::ProcessVideoFrame(const CapturedVideoFrame& vf) {
 
   // Emit JSON sidecar breadcrumb with required fields: frame_id, encode_ms, udp_bytes, rtt_ms, nack_count
   // Pipeline string captures all stages
-  if (Logger::Instance().IsVerboseJsonEnabled()) {
+  if (verbose_json) {
     StreamStats st = transport->GetStats();
     // Use steady duration for pipeline if needed, but spec requires encode_ms
     Logger::Instance().LogBreadcrumb(
@@ -1097,20 +1398,15 @@ void CastSession::ProcessVideoFrame(const CapturedVideoFrame& vf) {
 }
 
 void CastSession::ProcessAudioFrame(const CapturedAudioFrame& af) {
-  // Thin wrapper: the mute decision belongs here, not in the shared body, so
-  // that silence injection does not recurse back through it. A/V offset
-  // sampling also belongs here: silence keepalives are not captured content and
-  // their timestamps would drag the measured offset with them.
-  last_audio_capture_us_.store(SteadyUs(af.timestamp));
-  SampleAvCaptureOffset();
+  // Track recent capture-to-callback lag for stall keepalive anchoring, then
+  // enter the shared audio path (post-encode timestamps feed A/V offset).
+  const int64_t now_us = SteadyUs(std::chrono::steady_clock::now());
+  const int64_t lag_us = std::clamp<int64_t>(now_us - SteadyUs(af.timestamp), 0, 300000);
+  recent_audio_lag_us_.store(lag_us);
   ProcessAudioFrameInternal(af, /*allow_mute_check=*/true);
 }
 
 void CastSession::ProcessAudioFrameInternal(const CapturedAudioFrame& af, bool allow_mute_check) {
-  if (allow_mute_check && is_audio_muted_.load() && is_streaming_.load()) {
-    InjectSilenceAudioFrame();
-    return;
-  }
   std::shared_ptr<FrameCrypto> crypto;
   std::shared_ptr<RtpPacketizer> packetizer;
   std::shared_ptr<CastTransport> transport;
@@ -1123,75 +1419,125 @@ void CastSession::ProcessAudioFrameInternal(const CapturedAudioFrame& af, bool a
   if (!is_streaming_.load() || !crypto || !packetizer || !transport) {
     return;
   }
-  std::lock_guard<std::mutex> audio_lock(audio_mutex_);
-  if (!audio_encoder_) {
-    return;
-  }
 
-  // The emitted audio timeline must advance by exactly one frame per frame
-  // emitted. Two clocks want to drive it and they do not agree: the capture
-  // layer projects from the QPC render position and only advances when the
-  // endpoint actually delivers a buffer, while the silence frames sent when the
-  // endpoint is quiet (or while muted) are stamped from the wall clock. When the
-  // endpoint goes quiet the capture clock falls behind, so the first real frame
-  // after the gap is stamped before the last silence frame and the receiver's
-  // audio steps backwards, which is the progressive A/V desync.
-  //
-  // The stamp is corrected on the way *into* the encoder, not on the way out:
-  // audio_encoder derives rtp_timestamp from frame.timestamp, and that value is
-  // what the packetizer puts on the wire. Clamping the EncodedFrame afterwards
-  // would move capture_time while leaving the transmitted timestamp untouched.
-  // Frames arrive at the real capture rate, so pinning each stamp to at least
-  // one frame (minus the rate-correction margin) past the last emitted frame
-  // keeps the audio timeline monotonic whichever clock supplied the frame,
-  // while still letting the capture layer's measured rate through.
-  const int64_t rate = af.sample_rate > 0 ? af.sample_rate : 48000;
-  // The clamp is a monotonicity floor, not a rate: a full nominal 10 ms step
-  // would pull back every stamp the capture layer deliberately advanced by
-  // 9.999 ms to follow a fast sound-card clock, erasing the rate correction.
-  // Half a percent below nominal leaves room for the ±2000 ppm correction and
-  // still stops a backwards stamp or a silence keepalive from shortening time.
-  const int64_t frame_us = 1000000LL * static_cast<int64_t>(af.samples_per_channel) / rate;
-  const int64_t cadence_us = std::max<int64_t>(frame_us * 995 / 1000, 1);
-  const int64_t last_capture_us = last_audio_emit_us_.load();
-  const int64_t min_capture_us = last_capture_us + cadence_us;
   CapturedAudioFrame stamped = af;
-  if (SteadyUs(af.timestamp) < min_capture_us) {
-    stamped.timestamp =
-        std::chrono::steady_clock::time_point(std::chrono::microseconds(min_capture_us));
+  if (allow_mute_check && is_audio_muted_.load()) {
+    // Preserve the live device timestamp across mute so unmute resumes on
+    // the exact acoustic timeline with zero discontinuity or ramp.
+    stamped.pcm_data.assign(stamped.pcm_data.size(), 0);
   }
 
-  EncodedFrame raw_frame;
-  if (!audio_encoder_->Encode(stamped, raw_frame)) {
-    return;
+  std::vector<RtpPacket> packets;
+  {
+    std::lock_guard<std::mutex> audio_lock(audio_mutex_);
+    if (!audio_encoder_ || !is_streaming_.load()) {
+      return;
+    }
+
+    // Strict 1-us monotonic floor without clamping soundcard rate corrections.
+    const int64_t last_capture_us = last_audio_emit_us_.load();
+    if (last_capture_us > 0 && SteadyUs(stamped.timestamp) <= last_capture_us) {
+      stamped.timestamp =
+          std::chrono::steady_clock::time_point(std::chrono::microseconds(last_capture_us + 1));
+    }
+
+    const int64_t enc_in_us = SteadyUs(std::chrono::steady_clock::now());
+    EncodedFrame raw_frame;
+    if (!audio_encoder_->Encode(stamped, raw_frame)) {
+      return;
+    }
+
+    const int64_t lookahead_us = audio_encoder_->GetLookaheadUs();
+    const int64_t emit_us = SteadyUs(raw_frame.capture_time) + lookahead_us;
+    const int64_t next_emit_us =
+        (last_capture_us > 0) ? std::max(emit_us, last_capture_us + 1) : emit_us;
+    last_audio_emit_us_.store(next_emit_us);
+
+    if (have_last_audio_rtp_ts_) {
+      const int64_t delta_rtp =
+          static_cast<int64_t>(static_cast<int32_t>(raw_frame.rtp_timestamp - last_audio_rtp_ts_));
+      const int64_t expected_ticks = (stamped.samples_per_channel > 0)
+                                         ? static_cast<int64_t>(stamped.samples_per_channel)
+                                         : 480;
+      audio_rtp_step_error_ticks_.fetch_add(delta_rtp - expected_ticks, std::memory_order_relaxed);
+    }
+    last_audio_rtp_ts_ = raw_frame.rtp_timestamp;
+    have_last_audio_rtp_ts_ = true;
+
+    if (allow_mute_check) {
+      last_audio_capture_us_.store(SteadyUs(raw_frame.capture_time));
+      SampleAvCaptureOffset();
+    }
+
+    if (Logger::Instance().IsVerboseJsonEnabled()) {
+      std::lock_guard<std::mutex> tlock(av_telemetry_mutex_);
+      last_audio_trace_frame_id_ = raw_frame.frame_id;
+      last_audio_raw_source_us_ = SteadyUs(af.timestamp);
+      last_audio_enc_in_us_ = enc_in_us;
+    }
+
+    // Conditional 0x0402 extension: only when negotiated and only on delay
+    // change, during the 5-frame / 500 ms confirmation window, or every 50th
+    // frame (500 ms heartbeat).
+    const int adapted_delay_ms = playout_delay_ms_.load();
+    if (!audio_supports_adaptive_delay_.load() || adapted_delay_ms <= 0) {
+      raw_frame.playout_delay = std::chrono::milliseconds(0);
+    } else {
+      const auto now = std::chrono::steady_clock::now();
+      const bool delay_changed = (adapted_delay_ms != last_sent_audio_delay_ms_);
+      if (delay_changed) {
+        last_sent_audio_delay_ms_ = adapted_delay_ms;
+        audio_delay_resync_frames_ = 5;
+        audio_delay_resync_until_ = now + std::chrono::milliseconds(500);
+        audio_delay_heartbeat_counter_ = 0;
+      }
+      if (audio_delay_resync_frames_ > 0 && now > audio_delay_resync_until_) {
+        audio_delay_resync_frames_ = 0;
+      }
+      const bool in_resync_window =
+          audio_delay_resync_frames_ > 0 && now <= audio_delay_resync_until_;
+      const bool heartbeat_due = (++audio_delay_heartbeat_counter_ >= 50);
+      if (heartbeat_due) {
+        audio_delay_heartbeat_counter_ = 0;
+      }
+      if (delay_changed || in_resync_window || heartbeat_due) {
+        raw_frame.playout_delay = std::chrono::milliseconds(adapted_delay_ms);
+        if (audio_delay_resync_frames_ > 0) {
+          --audio_delay_resync_frames_;
+        }
+      } else {
+        raw_frame.playout_delay = std::chrono::milliseconds(0);
+      }
+    }
+
+    std::vector<uint8_t> encrypted_payload = crypto->Encrypt(raw_frame.frame_id, raw_frame.data);
+    raw_frame.data = std::move(encrypted_payload);
+    packets = packetizer->PacketizeFrame(raw_frame);
   }
 
-  int adapted_delay_ms = playout_delay_ms_.load();
-  if (adapted_delay_ms > 0) {
-    raw_frame.playout_delay = std::chrono::milliseconds(adapted_delay_ms);
-  }
-
-  std::vector<uint8_t> encrypted_payload = crypto->Encrypt(raw_frame.frame_id, raw_frame.data);
-  raw_frame.data = std::move(encrypted_payload);
-
-  auto packets = packetizer->PacketizeFrame(raw_frame);
-  if (transport->SendPackets(packets)) {
+  // Send outside audio_mutex_ so transport pacing never stalls audio callbacks
+  // or SetLiveAudioBitrateBps() / StopMediaPipeline().
+  if (!packets.empty() && transport->SendPackets(packets)) {
     last_audio_send_ms_.store(SteadyNowMs());
-    last_audio_emit_us_.store(SteadyUs(raw_frame.capture_time));
   }
 }
 
-// A frame the capture layer is not producing: the endpoint went quiet, or the
-// user muted. There is no capture timeline to continue here, so the wall clock
-// is the only reference; ProcessAudioFrameInternal pins the stamp to the
-// monotonicity floor past the last emitted frame, which keeps the audio
-// timeline moving forward without shortening time.
+// Keepalive silence frame emitted by AdaptationLoop when capture stalls >200 ms.
+// Anchored to wall_now - recent_audio_lag_us_ and never behind last_emit + frame_us.
 void CastSession::InjectSilenceAudioFrame() {
   CapturedAudioFrame af;
   af.sample_rate = 48000;
   af.channels = 2;
   af.samples_per_channel = 480;
-  af.timestamp = std::chrono::steady_clock::now();
+  const int64_t rate = std::max(af.sample_rate, 1);
+  const int64_t frame_us = (1000000LL * static_cast<int64_t>(af.samples_per_channel)) / rate;
+  const auto wall_now = std::chrono::steady_clock::now();
+  const auto target_ts = wall_now - std::chrono::microseconds(recent_audio_lag_us_.load());
+  const int64_t last_emit = last_audio_emit_us_.load();
+  af.timestamp = (last_emit > 0) ? std::max(std::chrono::steady_clock::time_point(
+                                                std::chrono::microseconds(last_emit + frame_us)),
+                                            target_ts)
+                                 : target_ts;
   af.pcm_data.assign(static_cast<size_t>(af.samples_per_channel * af.channels * 2), 0);
   ProcessAudioFrameInternal(af, /*allow_mute_check=*/false);
 }
@@ -1210,7 +1556,55 @@ void CastSession::SampleAvCaptureOffset() {
 }
 
 void CastSession::MaybeLogSessionStats() {
-  auto now = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (last_av_window_log_.time_since_epoch().count() == 0) {
+    last_av_window_log_ = now;
+    prev_av_window_time_ = now;
+  } else if (now - last_av_window_log_ >= std::chrono::seconds(2)) {
+    const int64_t offset_samples = av_offset_count_.exchange(0);
+    const int64_t offset_sum = av_offset_sum_us_.exchange(0);
+    const int64_t av_capture_offset_us = (offset_samples > 0) ? (offset_sum / offset_samples) : 0;
+    if (offset_samples > 0) {
+      session_log_offset_sum_us_ += offset_sum;
+      session_log_offset_count_ += offset_samples;
+    }
+
+    const bool have_sr_skew = have_sr_origin_skew_.load();
+    const int64_t sr_skew_us = have_sr_skew ? last_sr_origin_skew_us_.load() : 0;
+    if (have_sr_skew) {
+      av_sync_offset_ms_.store(
+          static_cast<int32_t>(std::llround(static_cast<double>(sr_skew_us) / 1000.0)));
+      if (have_prev_sr_window_skew_) {
+        const double dt_s =
+            std::max(0.001, std::chrono::duration<double>(now - prev_av_window_time_).count());
+        av_sync_drift_us_per_s_.store(static_cast<int32_t>(
+            std::llround(static_cast<double>(sr_skew_us - prev_sr_window_skew_us_) / dt_s)));
+      }
+      prev_sr_window_skew_us_ = sr_skew_us;
+      have_prev_sr_window_skew_ = true;
+    } else if (offset_samples > 0) {
+      if (have_prev_capture_window_offset_) {
+        const double dt_s =
+            std::max(0.001, std::chrono::duration<double>(now - prev_av_window_time_).count());
+        av_sync_drift_us_per_s_.store(static_cast<int32_t>(std::llround(
+            static_cast<double>(av_capture_offset_us - prev_capture_window_offset_us_) / dt_s)));
+      }
+      prev_capture_window_offset_us_ = av_capture_offset_us;
+      have_prev_capture_window_offset_ = true;
+    }
+    prev_av_window_time_ = now;
+    last_av_window_log_ = now;
+
+    const int64_t rtp_step_err = audio_rtp_step_error_ticks_.exchange(0);
+    if (Logger::Instance().IsVerboseJsonEnabled()) {
+      AvSyncWindow win;
+      win.av_capture_offset_us = av_capture_offset_us;
+      win.av_sr_origin_skew_us = sr_skew_us;
+      win.audio_rtp_step_error_ticks = rtp_step_err;
+      Logger::Instance().LogAvSyncWindow(win);
+    }
+  }
+
   if (last_session_log_.time_since_epoch().count() != 0 &&
       now - last_session_log_ < std::chrono::seconds(10)) {
     return;
@@ -1221,10 +1615,8 @@ void CastSession::MaybeLogSessionStats() {
            << " pli=" << s.pli_received << " loss=" << (s.packet_loss_fraction * 100.0) << "%"
            << " bitrate=" << s.bitrate_kbps << "kbps"
            << " fps=" << s.current_fps << " audio_ok=" << (enable_audio_ ? "yes" : "off");
-  const int64_t offset_samples = av_offset_count_.exchange(0);
-  const int64_t offset_sum = av_offset_sum_us_.exchange(0);
-  if (offset_samples > 0) {
-    const int64_t offset_us = offset_sum / offset_samples;
+  if (session_log_offset_count_ > 0) {
+    const int64_t offset_us = session_log_offset_sum_us_ / session_log_offset_count_;
     // Both stamps are source-timeline instants, so a steady offset is pipeline
     // age asymmetry — audio's render position sits slightly ahead of now and
     // video's present time slightly behind it — not misalignment. Only the
@@ -1235,8 +1627,10 @@ void CastSession::MaybeLogSessionStats() {
       drift << ", drift " << delta_us << " us";
     }
     av_offset_prev_us_.store(offset_us);
-    LOG_INFO << "A/V capture offset avg: " << offset_us << " us over " << offset_samples
+    LOG_INFO << "A/V capture offset avg: " << offset_us << " us over " << session_log_offset_count_
              << " samples" << drift.str();
+    session_log_offset_sum_us_ = 0;
+    session_log_offset_count_ = 0;
   }
 }
 
@@ -1490,16 +1884,26 @@ void CastSession::AdaptationLoop() {
       // The capture thread ends when its endpoint disappears and cannot be
       // reopened (device removed, driver reset). Keep trying to bring audio
       // back instead of leaving the TV on silence for the rest of the session.
+      // Never hold audio_mutex_ across blocking Start().
       const auto retry_now = std::chrono::steady_clock::now();
       if (retry_now - last_audio_restart_ >= std::chrono::seconds(3)) {
-        std::lock_guard<std::mutex> audio_lock(audio_mutex_);
-        if (audio_capture_ && !audio_capture_->IsCapturing() && is_streaming_.load() &&
+        auto audio_cap = AudioCapture();
+        if (audio_cap && !audio_cap->IsCapturing() && is_streaming_.load() &&
             !stop_requested_.load()) {
           last_audio_restart_ = retry_now;
-          if (audio_capture_->Start(48000, 2)) {
-            LOG_INFO << "Audio capture restarted";
-          } else {
-            LOG_WARN << "Audio capture is down; retrying in 3 s";
+          std::lock_guard<std::mutex> cap_lock(audio_capture_mutex_);
+          audio_cap = AudioCapture();
+          if (audio_cap && !audio_cap->IsCapturing() && is_streaming_.load() &&
+              !stop_requested_.load()) {
+            if (audio_cap->Start(48000, 2)) {
+              if (!is_streaming_.load() || stop_requested_.load()) {
+                audio_cap->Stop();
+              } else {
+                LOG_INFO << "Audio capture restarted";
+              }
+            } else {
+              LOG_WARN << "Audio capture is down; retrying in 3 s";
+            }
           }
         }
       }
@@ -1579,6 +1983,9 @@ void CastSession::AdaptationLoop() {
       dropped_frames_at_pressure_eval_ =
           video_frames_dropped_capture_.load(std::memory_order_relaxed);
 
+      if (!reconfigure_failed) {
+        EmitTransitionTrace("v", last_video_capture_us_.load());
+      }
       LOG_INFO << "Adaptive encode -> " << updated.current_resolution.width << "x"
                << updated.current_resolution.height << " @" << updated.current_framerate << "fps, "
                << updated.bitrate_kbps << " kbps";
@@ -1642,12 +2049,16 @@ void CastSession::StopMediaPipeline() {
     cap->Stop();
   }
   JoinOrDetach(video_encode_thread_, 500, "video encode");
-  // Barrier so any concurrent AdaptationLoop audio restart check finishes
-  // before audio_capture_->Stop() is invoked (and future checks see
-  // is_streaming_ == false).
-  { std::lock_guard<std::mutex> audio_lock(audio_mutex_); }
-  if (audio_capture_) {
-    audio_capture_->Stop();
+  {
+    std::lock_guard<std::mutex> cap_lock(audio_capture_mutex_);
+    std::shared_ptr<IAudioCapture> audio_cap;
+    {
+      std::lock_guard<std::mutex> ptr_lock(pipeline_ptr_mutex_);
+      audio_cap = std::move(audio_capture_);
+    }
+    if (audio_cap) {
+      audio_cap->Stop();
+    }
   }
   if (auto transport = Transport()) {
     transport->Stop();
@@ -1669,8 +2080,6 @@ void CastSession::StopMediaPipeline() {
     video_packetizer_.reset();
     audio_packetizer_.reset();
     transport_.reset();
-    // Keep the stopped capture backend for reconnect. StartStreamingMedia()
-    // replaces its callback and restarts it; the session destructor releases it.
     audio_capture_.reset();
   }
   ReleaseEncoderLater(std::move(released_encoder));
@@ -1735,10 +2144,9 @@ void CastSession::FailSession(const std::string& reason) {
 void CastSession::SetLiveVideoBitrateKbps(uint32_t kbps) {
   kbps = std::max<uint32_t>(1000, kbps);
 
-  bool reconfigure_failed = false;
   uint32_t target_kbps = kbps;
   {
-    std::lock_guard<std::mutex> lock(params_mutex_);
+    std::unique_lock<std::mutex> lock(params_mutex_);
     const auto caps = CapabilityModel::Evaluate(target_device_);
     kbps = std::min(kbps, caps.max_bitrate_kbps);
     bitrate_override_kbps_ = kbps;
@@ -1758,25 +2166,22 @@ void CastSession::SetLiveVideoBitrateKbps(uint32_t kbps) {
       return;
     }
 
+    // Unlock params_mutex_ before locking video_encoder_mutex_ so GetStats() /
+    // GET_STATUS never block behind a VAAPI reopen inside SetBitrate().
+    lock.unlock();
+
     {
       std::lock_guard<std::mutex> elock(video_encoder_mutex_);
       if (video_encoder_) {
-        VideoEncoderConfig new_cfg = video_encoder_->GetConfig();
-        new_cfg.bitrate_kbps = target_kbps;
-        reconfigure_failed = !video_encoder_->Reconfigure(new_cfg);
-        if (!reconfigure_failed) {
-          video_encoder_->ForceKeyFrame();
-        }
+        video_encoder_->SetBitrate(target_kbps);
+        video_encoder_->ForceKeyFrame();
       }
     }
-    if (!reconfigure_failed) {
-      current_stats_.bitrate_kbps = target_kbps;
-    }
+
+    lock.lock();
+    current_stats_.bitrate_kbps = target_kbps;
   }
-  if (reconfigure_failed) {
-    RequestReconnect("Encoder bitrate reconfigure failed");
-    return;
-  }
+  EmitTransitionTrace("v", last_video_capture_us_.load());
   LOG_INFO << "Video bitrate cap updated to " << kbps << " kbps; encoder target is " << target_kbps
            << " kbps";
 }
@@ -1785,18 +2190,40 @@ void CastSession::SetLiveAudioBitrateBps(uint32_t bps) {
   if (bps == 0) {
     return;
   }
-  std::lock_guard<std::mutex> lock(params_mutex_);
+  std::unique_lock<std::mutex> lock(params_mutex_);
   options_.audio_bitrate_bps = bps;
-  if (!starting_.load()) {
-    std::lock_guard<std::mutex> audio_lock(audio_mutex_);
-    if (audio_encoder_) {
-      audio_encoder_->SetBitrate(static_cast<int>(bps));
-    }
+  if (starting_.load()) {
+    return;
+  }
+  lock.unlock();
+  std::lock_guard<std::mutex> audio_lock(audio_mutex_);
+  if (audio_encoder_) {
+    audio_encoder_->SetBitrate(static_cast<int>(bps));
   }
 }
 
 void CastSession::SetStreamFrozen(bool freeze) {
-  is_frozen_.store(freeze);
+  if (!freeze && is_frozen_.load()) {
+    // Clear stale pre-freeze video capture timestamp and offset window while
+    // is_frozen_ still gates SampleAvCaptureOffset().
+    last_video_capture_us_.store(0);
+    av_offset_sum_us_.store(0);
+    av_offset_count_.store(0);
+    av_offset_prev_us_.store(0);
+    av_offset_have_prev_.store(false);
+  }
+  const bool was_frozen = is_frozen_.exchange(freeze);
+  if (was_frozen && !freeze) {
+    {
+      std::lock_guard<std::mutex> elock(video_encoder_mutex_);
+      if (video_encoder_) {
+        video_encoder_->ForceKeyFrame();
+      }
+    }
+    EmitTransitionTrace("v", last_video_capture_us_.load());
+  } else if (!was_frozen && freeze) {
+    EmitTransitionTrace("v", last_video_capture_us_.load());
+  }
   LOG_INFO << "[Session] Stream freeze set to " << (freeze ? "ON" : "OFF");
 }
 
@@ -1805,7 +2232,10 @@ bool CastSession::IsStreamFrozen() const {
 }
 
 void CastSession::SetAudioMuted(bool muted) {
-  is_audio_muted_.store(muted);
+  const bool was_muted = is_audio_muted_.exchange(muted);
+  if (was_muted != muted) {
+    EmitTransitionTrace("a", last_audio_capture_us_.load());
+  }
   LOG_INFO << "[Session] Live audio mute set to " << (muted ? "MUTED" : "UNMUTED");
 }
 
@@ -1815,6 +2245,7 @@ bool CastSession::IsAudioMuted() const {
 
 void CastSession::SetPlayoutDelayMs(int delay_ms) {
   adaptive_controller_.SetPlayoutDelayMs(delay_ms);
+  playout_delay_ms_.store(adaptive_controller_.GetPlayoutDelayMs());
   LOG_INFO << "[Session] Live playout delay target set to " << delay_ms << " ms";
 }
 
@@ -2102,7 +2533,12 @@ void CastSession::HandleWebrtcMessage(const std::string& payload) {
                    << offer_seq_num_ << ")";
           return;
         }
-        if (MirroringNegotiator::ParseAnswerJson(payload, video_keys_, audio_keys_, params)) {
+        if (MirroringNegotiator::ParseAnswerJson(payload,
+                                                 video_keys_,
+                                                 audio_keys_,
+                                                 params,
+                                                 offered_video_codec_,
+                                                 offered_target_delay_ms_)) {
           negotiated_params_ = params;
           answer_received_ = true;
         } else {
@@ -2134,6 +2570,11 @@ std::shared_ptr<CastChannel> CastSession::Channel() const {
 std::shared_ptr<IDisplayCapture> CastSession::DisplayCapture() const {
   std::lock_guard<std::mutex> lock(pipeline_ptr_mutex_);
   return display_capture_;
+}
+
+std::shared_ptr<IAudioCapture> CastSession::AudioCapture() const {
+  std::lock_guard<std::mutex> lock(pipeline_ptr_mutex_);
+  return audio_capture_;
 }
 
 std::shared_ptr<CastTransport> CastSession::Transport() const {
@@ -2183,6 +2624,8 @@ StreamStats CastSession::GetStats() const {
   s.adaptive_rung_index = adaptive_controller_.GetCurrentLadderIndex();
   s.adaptive_rung_count = static_cast<int>(adaptive_controller_.GetLadder().size());
   s.adaptive_enabled = adaptive_controller_.IsEnabled();
+  s.av_sync_offset_ms = av_sync_offset_ms_.load();
+  s.av_sync_drift_us_per_s = av_sync_drift_us_per_s_.load();
 
   if (recovery_.IsRecovering()) {
     s.recovery_attempt = recovery_.GetAttemptCount();

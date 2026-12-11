@@ -110,11 +110,14 @@ void SettingsTab::BuildUi() {
   adw_switch_row_set_active(ADW_SWITCH_ROW(audio_row_), cfg.audio_enabled);
   adw_preferences_group_add(audio_group, audio_row_);
 
-  // Mute sound while streaming
+  // Mute sound while streaming. Shown but never sensitive: a PulseAudio monitor
+  // is tapped after the sink volume, so muting the sink would mute the cast.
+  // The row stays to explain that, rather than letting the switch look useful.
   silence_row_ = adw_switch_row_new();
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(silence_row_), copy::kSilenceTitle);
   adw_action_row_set_subtitle(ADW_ACTION_ROW(silence_row_), copy::kSilenceHelp);
   adw_switch_row_set_active(ADW_SWITCH_ROW(silence_row_), cfg.silence_host_speakers);
+  gtk_widget_set_sensitive(silence_row_, FALSE);
   adw_preferences_group_add(audio_group, silence_row_);
 
   // Audio Quality
@@ -410,17 +413,6 @@ void SettingsTab::BuildUi() {
   };
   g_signal_connect(audio_quality_row_, "notify::selected", G_CALLBACK(on_aq_changed), this);
 
-  // 6. Silence Host Speakers Switch
-  auto on_silence_toggle = +[](GObject*, GParamSpec*, gpointer user_data) {
-    auto* self = static_cast<SettingsTab*>(user_data);
-    if (self->syncing_controls_) return;
-    gboolean state = adw_switch_row_get_active(ADW_SWITCH_ROW(self->silence_row_));
-    auto& c = ConfigStore::Instance().Mutable();
-    c.silence_host_speakers = state;
-    ConfigStore::Instance().Save();
-  };
-  g_signal_connect(silence_row_, "notify::active", G_CALLBACK(on_silence_toggle), this);
-
   // 7. Target Delay Scale
   auto on_delay_changed = +[](GtkRange* range, gpointer user_data) {
     auto* self = static_cast<SettingsTab*>(user_data);
@@ -624,7 +616,6 @@ void SettingsTab::UpdateDependentSensitivities(SessionState state) {
 
   // Audio
   if (audio_row_) gtk_widget_set_sensitive(audio_row_, is_session_idle);
-  if (silence_row_) gtk_widget_set_sensitive(silence_row_, is_session_idle && audio_on);
   bool audio_quality_sensitive = (is_session_idle && audio_on) ||
                                  (is_streaming && app_ && app_->IsActiveSessionAudioEnabled());
   if (audio_quality_row_) gtk_widget_set_sensitive(audio_quality_row_, audio_quality_sensitive);

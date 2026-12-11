@@ -25,9 +25,16 @@
 #ifndef DRM_FORMAT_NV12
 #define DRM_FORMAT_NV12 0x3231564e
 #endif
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#if defined(__has_include)
+#if __has_include(<linux/dma-buf.h>)
+#include <linux/dma-buf.h>
+#endif
+#endif
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -192,6 +199,18 @@ bool CallPortalRequest(GDBusConnection* conn, const char* method_name,
   return true;
 }
 
+void SyncDmaBufRead(int fd, bool start) {
+#if defined(DMA_BUF_IOCTL_SYNC)
+  if (fd < 0) return;
+  struct dma_buf_sync sync{};
+  sync.flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) | DMA_BUF_SYNC_READ;
+  while (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == -1 && errno == EINTR) {}
+#else
+  (void)fd;
+  (void)start;
+#endif
+}
+
 }  // namespace
 
 // xdg-desktop-portal ScreenCast source type bitmask constants.
@@ -228,7 +247,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
     last_source_ts_ = Clock::time_point{};
     last_emit_ts_ = Clock::time_point{};
     last_emit_now_ = Clock::time_point{};
-    last_budget_ts_ = Clock::time_point{};
+    budget_next_emit_ = Clock::time_point{};
 
     uint32_t node_id = 0;
     if (!RequestPortalSession(&node_id)) {
@@ -388,6 +407,8 @@ class PipeWirePortalCapture : public IDisplayCapture {
   }
 
  private:
+  using Clock = std::chrono::steady_clock;
+
   // Probe whether the running portal/compositor advertises the window source
   // type. AvailableSourceTypes is a D-Bus property of
   // org.freedesktop.portal.ScreenCast, not a method: calling a
@@ -760,14 +781,93 @@ class PipeWirePortalCapture : public IDisplayCapture {
             LOG_INFO << "PipeWire format negotiated: BGRx " << self->width_ << "x" << self->height_
                      << " (SW fallback)";
           }
+
+          // Request SPA_META_Header timestamps, SPA_META_Cursor, and shallow
+          // 2..4 buffer depth so compositor frames do not pile up in the ring.
+          uint8_t meta_buf[1024];
+          struct spa_pod_builder mb = SPA_POD_BUILDER_INIT(meta_buf, sizeof(meta_buf));
+          const struct spa_pod* meta_params[3];
+          uint32_t n_meta = 0;
+
+          if (const auto* header_meta =
+                  static_cast<const struct spa_pod*>(spa_pod_builder_add_object(
+                      &mb,
+                      SPA_TYPE_OBJECT_ParamMeta,
+                      SPA_PARAM_Meta,
+                      SPA_PARAM_META_type,
+                      SPA_POD_Id(SPA_META_Header),
+                      SPA_PARAM_META_size,
+                      SPA_POD_Int(static_cast<int32_t>(sizeof(struct spa_meta_header)))))) {
+            meta_params[n_meta++] = header_meta;
+          }
+          constexpr int32_t kMinCursorMetaSize = static_cast<int32_t>(
+              sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 4);
+          constexpr int32_t kDefaultCursorMetaSize = static_cast<int32_t>(
+              sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 64 * 64 * 4);
+          constexpr int32_t kMaxCursorMetaSize = static_cast<int32_t>(
+              sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 256 * 256 * 4);
+          if (const auto* cursor_meta =
+                  static_cast<const struct spa_pod*>(spa_pod_builder_add_object(
+                      &mb,
+                      SPA_TYPE_OBJECT_ParamMeta,
+                      SPA_PARAM_Meta,
+                      SPA_PARAM_META_type,
+                      SPA_POD_Id(SPA_META_Cursor),
+                      SPA_PARAM_META_size,
+                      SPA_POD_CHOICE_RANGE_Int(
+                          kDefaultCursorMetaSize, kMinCursorMetaSize, kMaxCursorMetaSize)))) {
+            meta_params[n_meta++] = cursor_meta;
+          }
+          if (const auto* buf_param = static_cast<const struct spa_pod*>(spa_pod_builder_add_object(
+                  &mb,
+                  SPA_TYPE_OBJECT_ParamBuffers,
+                  SPA_PARAM_Buffers,
+                  SPA_PARAM_BUFFERS_buffers,
+                  SPA_POD_CHOICE_RANGE_Int(3, 2, 4),
+                  SPA_PARAM_BUFFERS_dataType,
+                  SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_DmaBuf) | (1 << SPA_DATA_MemFd) |
+                                           (1 << SPA_DATA_MemPtr))))) {
+            meta_params[n_meta++] = buf_param;
+          }
+          if (n_meta > 0 && self->pw_stream_) {
+            const int ret = pw_stream_update_params(self->pw_stream_, meta_params, n_meta);
+            if (ret < 0) {
+              LOG_DEBUG << "PipeWire pw_stream_update_params ignored (" << ret
+                        << "); continuing with defaults";
+            }
+          }
         }
       };
       ev.process = [](void* data) {
         auto* self = static_cast<PipeWirePortalCapture*>(data);
         if (!self->running_.load() || !self->pw_stream_) return;
 
-        struct pw_buffer* b = pw_stream_dequeue_buffer(self->pw_stream_);
-        if (!b || !b->buffer) return;
+        auto is_valid_buffer = [](const struct pw_buffer* buf) -> bool {
+          if (!buf || !buf->buffer) return false;
+          const struct spa_buffer* sb = buf->buffer;
+          if (sb->n_datas == 0 || !sb->datas || !sb->datas[0].chunk) return false;
+          if (sb->datas[0].type != SPA_DATA_DmaBuf && sb->datas[0].chunk->size == 0) return false;
+          if (sb->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) return false;
+          return true;
+        };
+
+        // Drain the PipeWire queue to the newest valid buffer so superseded
+        // frames never build multi-frame lag under load.
+        struct pw_buffer* b = nullptr;
+        while (struct pw_buffer* next = pw_stream_dequeue_buffer(self->pw_stream_)) {
+          if (is_valid_buffer(next)) {
+            self->frames_fresh_.fetch_add(1);
+            if (b) {
+              pw_stream_queue_buffer(self->pw_stream_, b);
+            }
+            b = next;
+          } else {
+            self->frames_empty_.fetch_add(1);
+            pw_stream_queue_buffer(self->pw_stream_, next);
+          }
+        }
+        self->MaybeLogFrameStats();
+        if (!b) return;
 
         struct spa_buffer* sbuf = b->buffer;
         if (self->width_ <= 0 || self->height_ <= 0) {
@@ -775,26 +875,9 @@ class PipeWirePortalCapture : public IDisplayCapture {
           return;
         }
 
-        // A buffer can carry no picture: a metadata-only update (size 0) or one
-        // the producer flagged corrupted. Encoding it, or keeping it as the
-        // idle re-send frame, would put a blank or stale picture on the TV.
-        if (sbuf->n_datas == 0 || !sbuf->datas || !sbuf->datas[0].chunk ||
-            (sbuf->datas[0].type != SPA_DATA_DmaBuf && sbuf->datas[0].chunk->size == 0) ||
-            (sbuf->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
-          self->frames_empty_.fetch_add(1);
-          self->MaybeLogFrameStats();
-          pw_stream_queue_buffer(self->pw_stream_, b);
-          return;
-        }
-        self->frames_fresh_.fetch_add(1);
-        self->MaybeLogFrameStats();
-
-        // Hold the compositor to the target fps. The negotiated SPA range tops
-        // out at 360/1 and the compositor owns the cadence, so without this
-        // budget SetTargetFps() was a no-op once Start() had returned and an
-        // adaptive downshift to 30 fps still copied, cursor-blended and encoded
-        // every 60 fps frame that arrived.
-        if (!self->FrameBudgetOpen()) {
+        // Check target-fps phase budget before any cursor/pixel copy or mmap.
+        const auto now = Clock::now();
+        if (!self->FrameBudgetOpen(now)) {
           self->frames_throttled_.fetch_add(1);
           pw_stream_queue_buffer(self->pw_stream_, b);
           return;
@@ -843,7 +926,6 @@ class PipeWirePortalCapture : public IDisplayCapture {
 
         CapturedVideoFrame vf;
 
-        const auto now = Clock::now();
         const int64_t now_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
         int64_t pts_ns = 0;
@@ -860,35 +942,18 @@ class PipeWirePortalCapture : public IDisplayCapture {
           }
         }
 
+        // Compute timeline state locally; commit only after copy/convert succeeds.
+        int64_t next_pts_ns = 0;
         Clock::time_point source_ts = now;
         if (have_pts) {
           // A cursor-only update carries the previous presentation time. Using
           // it as-is would step video ahead by the present lag, so carry the
           // previous source instant instead, as the Windows capturer does.
-          source_ts = (pts_ns <= self->last_pts_ns_)
+          source_ts = (self->last_pts_ns_ != 0 && pts_ns <= self->last_pts_ns_ &&
+                       self->last_source_ts_ != Clock::time_point{})
                           ? self->last_source_ts_
                           : Clock::time_point(std::chrono::nanoseconds(pts_ns));
-          self->last_pts_ns_ = pts_ns;
-          self->last_source_ts_ = source_ts;
-        } else {
-          self->last_pts_ns_ = 0;
-          self->last_source_ts_ = source_ts;
-        }
-
-        // Keep the source timeline monotonic. Portals without usable pts fall
-        // back to now(); when that does not advance, step by elapsed time.
-        // ResendIdleFrame() advances the same timeline from the PipeWire main
-        // loop, hence the lock.
-        {
-          std::lock_guard<std::mutex> lk(self->last_frame_mutex_);
-          if (source_ts <= self->last_emit_ts_) {
-            const auto elapsed = std::max(now - self->last_emit_now_, Clock::duration(1));
-            vf.timestamp = self->last_emit_ts_ + elapsed;
-          } else {
-            vf.timestamp = source_ts;
-          }
-          self->last_emit_ts_ = vf.timestamp;
-          self->last_emit_now_ = now;
+          next_pts_ns = pts_ns;
         }
 
         vf.width = self->width_;
@@ -927,6 +992,7 @@ class PipeWirePortalCapture : public IDisplayCapture {
           size_t uv_avail = 0;
           void* uv_map = nullptr;
           size_t uv_map_size = 0;
+          int uv_dmabuf_fd = -1;
           auto finalize_sw_frame = [&](const uint8_t* ptr, size_t avail_bytes, int stride) {
             if (!ptr || avail_bytes == 0 || stride <= 0) return;
             const size_t y_bytes = static_cast<size_t>(stride) * self->height_;
@@ -951,6 +1017,24 @@ class PipeWirePortalCapture : public IDisplayCapture {
             vf.width = self->width_;
             vf.height = self->height_;
             vf.stride = stride;
+
+            // Pixel copy succeeded: commit timeline state and budget now so failed
+            // mmap/split_nv12 attempts never advance timeline or phase state.
+            self->last_pts_ns_ = next_pts_ns;
+            self->last_source_ts_ = source_ts;
+            self->AdvanceFrameBudget(now);
+            {
+              std::lock_guard<std::mutex> lk(self->last_frame_mutex_);
+              if (source_ts <= self->last_emit_ts_) {
+                const auto elapsed = std::max(now - self->last_emit_now_, Clock::duration(1));
+                vf.timestamp = self->last_emit_ts_ + elapsed;
+              } else {
+                vf.timestamp = source_ts;
+              }
+              self->last_emit_ts_ = vf.timestamp;
+              self->last_emit_now_ = now;
+            }
+
             if (is_nv12) {
               // Signal NV12 CPU payload so GpuProcessor uses NV12->NV12 directly.
               vf.is_dmabuf = true;
@@ -1027,6 +1111,10 @@ class PipeWirePortalCapture : public IDisplayCapture {
                 void* mapped = mmap(nullptr, uv_map_size, PROT_READ, flags, uv.fd, 0);
                 if (mapped != MAP_FAILED) {
                   uv_map = mapped;
+                  if (uv.type == SPA_DATA_DmaBuf) {
+                    uv_dmabuf_fd = uv.fd;
+                    SyncDmaBufRead(uv_dmabuf_fd, true);
+                  }
                   uv_ptr = static_cast<const uint8_t*>(mapped) + uv_off;
                   uv_avail = std::min(uv_chunk > 0 ? uv_chunk : (uv_map_size - uv_off),
                                       uv_map_size - uv_off);
@@ -1076,13 +1164,16 @@ class PipeWirePortalCapture : public IDisplayCapture {
             if (map_size > 0 && offset < map_size) {
               void* mapped = mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, 0);
               if (mapped != MAP_FAILED) {
+                SyncDmaBufRead(fd, true);
                 const size_t avail =
                     std::min(chunk_size > 0 ? chunk_size : (map_size - offset), map_size - offset);
                 finalize_sw_frame(static_cast<const uint8_t*>(mapped) + offset, avail, src_stride);
+                SyncDmaBufRead(fd, false);
                 munmap(mapped, map_size);
               }
             }
           }
+          if (uv_dmabuf_fd >= 0) SyncDmaBufRead(uv_dmabuf_fd, false);
           if (uv_map) munmap(uv_map, uv_map_size);
         }
 
@@ -1196,19 +1287,24 @@ class PipeWirePortalCapture : public IDisplayCapture {
     }
   }
 
-  // True when the frame cadence the adaptive controller asked for allows
-  // another frame now. One target-fps interval per frame, with 10% slack so two
-  // independent 60 Hz clocks (compositor and target) cannot beat against each
-  // other into dropping every second frame.
-  bool FrameBudgetOpen() {
-    const auto now = Clock::now();
+  // True when the target-fps phase deadline allows another frame now.
+  // Phase-deadline gating allows normal ±25% compositor jitter at 60 Hz
+  // without dropping alternating frames, while still capping 120/144 Hz down.
+  bool FrameBudgetOpen(Clock::time_point now) {
     const int fps = target_fps_.load();
     const auto interval = std::chrono::microseconds(1000000 / (fps > 0 ? fps : 60));
-    if (last_budget_ts_ != Clock::time_point{} && now - last_budget_ts_ < interval * 9 / 10) {
-      return false;
+    if (budget_next_emit_ == Clock::time_point{}) return true;
+    if (budget_next_emit_ > now + 2 * interval) {
+      budget_next_emit_ = now;
+      return true;
     }
-    last_budget_ts_ = now;
-    return true;
+    return now >= budget_next_emit_ - interval / 4;
+  }
+
+  void AdvanceFrameBudget(Clock::time_point now) {
+    const int fps = target_fps_.load();
+    const auto interval = std::chrono::microseconds(1000000 / (fps > 0 ? fps : 60));
+    budget_next_emit_ = std::max(now, budget_next_emit_) + interval;
   }
 
   // Hands a frame to the session and keeps it so ResendIdleFrame() can repeat
@@ -1350,14 +1446,13 @@ class PipeWirePortalCapture : public IDisplayCapture {
   int stride_ = 0;
   enum spa_video_format negotiated_format_ = SPA_VIDEO_FORMAT_UNKNOWN;
   std::atomic<int> target_fps_{60};
-  using Clock = std::chrono::steady_clock;
   int64_t last_pts_ns_ = 0;
   Clock::time_point last_source_ts_{};
   Clock::time_point last_emit_ts_{};
   Clock::time_point last_emit_now_{};
-  // Last frame the target-fps budget let through. Process callback only, so it
+  // Phase deadline for the target-fps budget. Process callback only, so it
   // never holds back an idle re-send.
-  Clock::time_point last_budget_ts_{};
+  Clock::time_point budget_next_emit_{};
   // When a frame last reached the session, fresh or re-sent (last_frame_mutex_).
   Clock::time_point last_emit_{};
 

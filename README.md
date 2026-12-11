@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/vindeckyy/CastMirror/actions/workflows/ci.yml"><img src="https://github.com/vindeckyy/CastMirror/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/tests-297-2da44e" alt="297 tests">
+  <img src="https://img.shields.io/badge/tests-322-2da44e" alt="322 tests">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2B-0078d4" alt="Windows 10 and later">
   <img src="https://img.shields.io/badge/also-Linux-8c93a0" alt="Linux packages also available">
   <img src="https://img.shields.io/badge/license-Apache--2.0-8c93a0" alt="Apache-2.0">
@@ -92,7 +92,7 @@ dotnet test tests\winui\CastMirror.Tests.csproj :: .NET client unit tests
 package.ps1                                    :: tests, self-contained publish, licence checks
 ```
 
-Architecture notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), the Cast protocol details in [docs/protocol.md](docs/protocol.md), test results (<!-- testcount -->297<!-- /testcount --> cases) in [docs/TEST_REPORT.md](docs/TEST_REPORT.md), and device test results in [docs/DEVICE_MATRIX.md](docs/DEVICE_MATRIX.md). Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Architecture notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), the Cast protocol details in [docs/protocol.md](docs/protocol.md), test results (<!-- testcount -->322<!-- /testcount --> cases) in [docs/TEST_REPORT.md](docs/TEST_REPORT.md), and device test results in [docs/DEVICE_MATRIX.md](docs/DEVICE_MATRIX.md). Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## What it isn't
 

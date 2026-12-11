@@ -47,6 +47,9 @@ void AdaptiveController::Initialize(const StreamStats& initial_target, QualityPr
   last_eval_time_ = std::chrono::steady_clock::now();
   last_downshift_time_ = last_eval_time_ - std::chrono::seconds(10);
   last_floor_warning_time_ = {};
+  last_bitrate_change_time_ = {};
+  min_bitrate_step_percent_ = 0;
+  bitrate_step_cooldown_ms_ = 0;
   encode_pressure_windows_ = 0;
   encode_pressure_pending_ = false;
   last_encode_utilization_ = 0.0;
@@ -93,6 +96,7 @@ void AdaptiveController::SetBitrateCapKbps(uint32_t kbps) {
   custom_target_kbps_ = kbps;
   if (kbps > 0 && current_bitrate_kbps_ > kbps) {
     current_bitrate_kbps_ = kbps;
+    last_bitrate_change_time_ = std::chrono::steady_clock::now();
   }
 }
 
@@ -117,6 +121,13 @@ void AdaptiveController::ResetRungForBitrate(uint32_t bitrate_kbps) {
   consecutive_loss_events_ = 0;
   consecutive_clean_seconds_ = 0;
   last_downshift_time_ = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+  last_bitrate_change_time_ = std::chrono::steady_clock::now();
+}
+
+void AdaptiveController::SetBitrateChangeHysteresis(int min_step_percent, int cooldown_ms) {
+  std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+  min_bitrate_step_percent_ = std::clamp(min_step_percent, 0, 100);
+  bitrate_step_cooldown_ms_ = std::max(0, cooldown_ms);
 }
 
 void AdaptiveController::SetPlayoutDelayMs(int delay_ms) {
@@ -234,6 +245,7 @@ void AdaptiveController::ResetFeedbackWindow() {
   encode_pressure_pending_ = false;
   last_encode_pressure_time_ = {};
   last_encode_disabled_warn_ = {};
+  last_bitrate_change_time_ = {};
   last_eval_time_ = std::chrono::steady_clock::now();
 }
 
@@ -369,6 +381,7 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
       max_encode_width_ = current_resolution_.width;
       max_encode_height_ = current_resolution_.height;
       last_downshift_time_ = now;
+      last_bitrate_change_time_ = now;
       last_encode_downshift_time_ = now;
       consecutive_clean_seconds_ = 0;
       out_updated_settings.current_resolution = current_resolution_;
@@ -400,7 +413,11 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
 
   const auto since_downshift =
       std::chrono::duration_cast<std::chrono::milliseconds>(now - last_downshift_time_).count();
-  const bool can_downshift = since_downshift >= (4 * eval_interval_ms_);
+  const int64_t downshift_cooldown_ms =
+      (!allow_resolution_change_ && bitrate_step_cooldown_ms_ > 0)
+          ? std::max<int64_t>(4 * eval_interval_ms_, bitrate_step_cooldown_ms_)
+          : static_cast<int64_t>(4 * eval_interval_ms_);
+  const bool can_downshift = since_downshift >= downshift_cooldown_ms;
 
   // Playout delay adaptation:
   // Step up delay: 150ms -> 200ms -> 300ms -> 400ms when EWMA_Jitter > 30ms or loss_fraction > 0.03 (or NACK burst).
@@ -462,6 +479,7 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
       current_rung_idx_++;
       current_bitrate_kbps_ = ladder_[current_rung_idx_].bitrate_kbps;
       last_downshift_time_ = now;
+      last_bitrate_change_time_ = now;
       apply_caps();
       consecutive_loss_events_ = 0;
       rtt_rising_ticks_ = 0;
@@ -482,6 +500,7 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
         current_rung_idx_++;
         current_bitrate_kbps_ = ladder_[current_rung_idx_].bitrate_kbps;
         last_downshift_time_ = now;
+        last_bitrate_change_time_ = now;
         apply_caps();
         consecutive_loss_events_ = 0;
         rtt_rising_ticks_ = 0;
@@ -523,14 +542,38 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
     // links.
     if (custom_target_kbps_ > 0 && consecutive_clean_seconds_ >= kRampUpCleanTicks &&
         rtt_rising_ticks_ == 0 && current_bitrate_kbps_ < custom_target_kbps_) {
-      uint32_t gap = custom_target_kbps_ - current_bitrate_kbps_;
-      uint32_t step = std::max<uint32_t>(500, gap / 2);
-      uint32_t before = current_bitrate_kbps_;
-      current_bitrate_kbps_ = std::min(custom_target_kbps_, current_bitrate_kbps_ + step);
-      apply_caps();
-      consecutive_clean_seconds_ = 0;
-      LOG_INFO << "Aggressive bitrate ramp-up -> " << current_bitrate_kbps_ << " kbps (from "
-               << before << ", target " << custom_target_kbps_ << ")";
+      const bool cooldown_ok =
+          bitrate_step_cooldown_ms_ <= 0 ||
+          last_bitrate_change_time_.time_since_epoch().count() == 0 ||
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - last_bitrate_change_time_)
+                  .count() >= bitrate_step_cooldown_ms_;
+      if (cooldown_ok) {
+        uint32_t gap = custom_target_kbps_ - current_bitrate_kbps_;
+        uint32_t step = std::max<uint32_t>(500, gap / 2);
+        if (min_bitrate_step_percent_ > 0) {
+          const uint64_t pct_step = (static_cast<uint64_t>(current_bitrate_kbps_) *
+                                         static_cast<uint64_t>(min_bitrate_step_percent_) +
+                                     99ULL) /
+                                    100ULL;
+          const uint32_t min_step =
+              std::max<uint32_t>(500, static_cast<uint32_t>(std::min<uint64_t>(pct_step, 1000000)));
+          if (gap <= (min_step * 3u) / 2u ||
+              current_bitrate_kbps_ + std::max(step, min_step) >= custom_target_kbps_) {
+            step = gap;
+          } else {
+            step = std::max(step, min_step);
+          }
+        }
+        uint32_t before = current_bitrate_kbps_;
+        current_bitrate_kbps_ = std::min(custom_target_kbps_, current_bitrate_kbps_ + step);
+        apply_caps();
+        if (current_bitrate_kbps_ != before) {
+          last_bitrate_change_time_ = now;
+        }
+        consecutive_clean_seconds_ = 0;
+        LOG_INFO << "Aggressive bitrate ramp-up -> " << current_bitrate_kbps_ << " kbps (from "
+                 << before << ", target " << custom_target_kbps_ << ")";
+      }
     }
 
     // Resolution/fps upshift stays on the slow cadence (10 s clean + 15 s
@@ -573,6 +616,7 @@ bool AdaptiveController::CheckAdaptation(StreamStats& out_updated_settings) {
           // exceeds the rung's nominal bitrate (e.g. 12 Mbps at 1080p60).
           current_bitrate_kbps_ = std::max(current_bitrate_kbps_, next_br);
           apply_caps();
+          last_bitrate_change_time_ = now;
           consecutive_clean_seconds_ = 0;
 
           LOG_INFO << "Adaptive bitrate upshift -> " << current_bitrate_kbps_ << " kbps (rung "

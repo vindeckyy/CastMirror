@@ -251,6 +251,7 @@ void AppConfig::Validate() {
   launch_timeout_s = std::clamp(launch_timeout_s, 3, 15);
   answer_timeout_s = std::clamp(answer_timeout_s, 3, 10);
   audio_bitrate_bps = std::clamp(audio_bitrate_bps, 64000u, 256000u);
+  audio_sync_offset_ms = std::clamp(audio_sync_offset_ms, -500, 500);
   if (schema_version < 1) schema_version = 3;
   // Normalize source kind string.
   if (last_source_kind != "monitor" && last_source_kind != "window") {
@@ -465,6 +466,10 @@ bool ConfigStore::LoadLocked(const std::string& path_to_load) {
     if (j.contains("reconnect_window_s"))
       ConfigReadInt(j, "reconnect_window_s", &config_.reconnect_window_s);
     if (j.contains("ui_theme")) ConfigReadString(j, "ui_theme", &config_.ui_theme);
+    if (j.contains("audio_sync_offset_ms"))
+      ConfigReadInt(j, "audio_sync_offset_ms", &config_.audio_sync_offset_ms);
+    if (j.contains("compensate_host_sink_latency"))
+      ConfigReadBool(j, "compensate_host_sink_latency", &config_.compensate_host_sink_latency);
 
     config_.Validate();
     BumpRevision();
@@ -559,6 +564,8 @@ bool ConfigStore::Save(const std::string& custom_path) {
     j["global_hotkeys"] = snapshot.global_hotkeys;
     j["reconnect_window_s"] = snapshot.reconnect_window_s;
     j["ui_theme"] = snapshot.ui_theme;
+    j["audio_sync_offset_ms"] = snapshot.audio_sync_offset_ms;
+    j["compensate_host_sink_latency"] = snapshot.compensate_host_sink_latency;
 
     // Atomic write: write to tmp + fsync + rename, backup previous
     std::string tmp_path = path_to_save + ".tmp";

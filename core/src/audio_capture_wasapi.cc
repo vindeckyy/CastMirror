@@ -1,14 +1,17 @@
 #include "castcore/audio_capture_wasapi.h"
+#include "castcore/config.h"
 #include "castcore/logger.h"
 #include "castcore/win_time.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 
 #if defined(_WIN32)
-#include <algorithm>
 #include <functiondiscoverykeys_devpkey.h>
+#include <mmsystem.h>
 #endif
 
 namespace castcore {
@@ -142,8 +145,25 @@ void WasapiAudioCapture::SetHostSilence(bool silence) {
   }
 }
 
+void WasapiAudioCapture::SetAudioSyncOffsetMs(int offset_ms) {
+  has_sync_offset_override_.store(true);
+  audio_sync_offset_ms_.store(std::clamp(offset_ms, -500, 500));
+}
+
+void WasapiAudioCapture::SetCompensateHostSinkLatency(bool compensate) {
+  has_compensate_override_.store(true);
+  compensate_host_sink_latency_.store(compensate);
+}
+
 bool WasapiAudioCapture::Start(int sample_rate, int channels) {
   Stop();
+  if (!has_sync_offset_override_.load()) {
+    audio_sync_offset_ms_.store(
+        std::clamp(ConfigStore::Instance().Get().audio_sync_offset_ms, -500, 500));
+  }
+  if (!has_compensate_override_.load()) {
+    compensate_host_sink_latency_.store(ConfigStore::Instance().Get().compensate_host_sink_latency);
+  }
   output_rate_ = sample_rate > 0 ? std::max(sample_rate, 100) : 48000;
   output_channels_ = channels > 0 ? channels : 2;
   // The converters always produce interleaved L/R pairs; any other count would
@@ -204,7 +224,20 @@ bool WasapiAudioCapture::IsCapturing() const {
 }
 
 #if defined(_WIN32)
+void WasapiAudioCapture::EnsureDeviceNotifierOnThread() {
+  if (enumerator_) return;
+  const HRESULT hr = CoCreateInstance(
+      __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator_));
+  if (FAILED(hr)) {
+    LOG_WARN << "WASAPI: MMDeviceEnumerator failed: hr=0x" << std::hex << hr << std::dec;
+    return;
+  }
+  notifier_.Attach(new DefaultDeviceNotifier(&device_changed_));
+  enumerator_->RegisterEndpointNotificationCallback(notifier_.Get());
+}
+
 bool WasapiAudioCapture::InitProcessLoopback() {
+  EnsureDeviceNotifierOnThread();
   using ActivateFn = HRESULT(WINAPI*)(LPCWSTR,
                                       REFIID,
                                       PROPVARIANT*,
@@ -301,6 +334,19 @@ bool WasapiAudioCapture::InitProcessLoopback() {
     return false;
   }
 
+  observed_period_us_ = 10000;
+  REFERENCE_TIME default_period = 0;
+  if (SUCCEEDED(audio_client->GetDevicePeriod(&default_period, nullptr)) && default_period > 0) {
+    observed_period_us_ = std::clamp<int64_t>(default_period / 10LL, 10000LL, 100000LL);
+  }
+  stream_latency_us_ = 0;
+  REFERENCE_TIME stream_latency = 0;
+  if (SUCCEEDED(audio_client->GetStreamLatency(&stream_latency)) && stream_latency > 0) {
+    stream_latency_us_ = stream_latency / 10LL;
+    LOG_INFO << "WASAPI: process loopback latency " << (stream_latency / 10000.0) << " ms, period "
+             << (observed_period_us_ / 1000.0) << " ms";
+  }
+
   src_rate_ = 48000;
   src_channels_ = 2;
   src_is_float_ = false;
@@ -313,17 +359,11 @@ bool WasapiAudioCapture::InitProcessLoopback() {
 
 bool WasapiAudioCapture::InitOnThread() {
   if (target_pid_ != 0) return InitProcessLoopback();
-  HRESULT hr = S_OK;
+  EnsureDeviceNotifierOnThread();
   if (!enumerator_) {
-    hr = CoCreateInstance(
-        __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator_));
-    if (FAILED(hr)) {
-      LOG_ERROR << "WASAPI: MMDeviceEnumerator failed: hr=0x" << std::hex << hr << std::dec;
-      return false;
-    }
-    notifier_.Attach(new DefaultDeviceNotifier(&device_changed_));
-    enumerator_->RegisterEndpointNotificationCallback(notifier_.Get());
+    return false;
   }
+  HRESULT hr = S_OK;
   Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator = enumerator_;
 
   Microsoft::WRL::ComPtr<IMMDevice> device;
@@ -399,13 +439,22 @@ bool WasapiAudioCapture::InitOnThread() {
     return false;
   }
 
-  // Report the period the engine settled on. The capture-event cadence (and
-  // how often the idle silence path can run) follows it, not kIdleWakeMs.
-  REFERENCE_TIME stream_latency = 0;
-  if (SUCCEEDED(audio_client->GetStreamLatency(&stream_latency))) {
-    LOG_INFO << "WASAPI: engine stream latency " << (stream_latency / 10000.0)
-             << " ms (idle wake poll " << kIdleWakeMs << " ms)";
+  observed_period_us_ = 10000;
+  REFERENCE_TIME default_period = 0;
+  if (SUCCEEDED(audio_client->GetDevicePeriod(&default_period, nullptr)) && default_period > 0) {
+    observed_period_us_ = std::clamp<int64_t>(default_period / 10LL, 10000LL, 100000LL);
   }
+
+  // Report the period and latency the engine settled on. The idle silence
+  // grace follows observed_period_us_ rather than racing kIdleWakeMs.
+  stream_latency_us_ = 0;
+  REFERENCE_TIME stream_latency = 0;
+  if (SUCCEEDED(audio_client->GetStreamLatency(&stream_latency)) && stream_latency > 0) {
+    stream_latency_us_ = stream_latency / 10LL;
+  }
+  LOG_INFO << "WASAPI: engine stream latency " << (stream_latency / 10000.0)
+           << " ms, device period " << (observed_period_us_ / 1000.0) << " ms (idle wake poll "
+           << kIdleWakeMs << " ms)";
 
   hr = audio_client->SetEventHandle(capture_event_);
   if (FAILED(hr)) {
@@ -431,11 +480,35 @@ bool WasapiAudioCapture::InitOnThread() {
   return true;
 }
 
-void WasapiAudioCapture::EmitSilenceFrames(int samples, std::chrono::steady_clock::time_point ts) {
-  if (pending_.empty()) {
-    pending_start_ts_ = ts;
+void WasapiAudioCapture::AnchorOrSteerPendingStart(
+    std::chrono::steady_clock::time_point implied_start, bool has_valid_qpc, bool discontinuity) {
+  if (!pending_has_start_ || discontinuity) {
+    pending_start_ts_ = implied_start;
     pending_has_start_ = true;
+    return;
   }
+  if (!has_valid_qpc) {
+    return;
+  }
+  const int64_t err_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(implied_start - pending_start_ts_)
+          .count();
+  if (std::llabs(err_us) > 20000) {
+    pending_start_ts_ = implied_start;
+  } else {
+    const int64_t step_us = std::llround(0.03 * static_cast<double>(err_us));
+    pending_start_ts_ += std::chrono::microseconds(step_us);
+  }
+}
+
+void WasapiAudioCapture::EmitSilenceFrames(int samples,
+                                           std::chrono::steady_clock::time_point buffer_ts,
+                                           bool has_valid_qpc, bool discontinuity) {
+  if (samples <= 0) return;
+  const size_t queued_frames_before = pending_.size() / static_cast<size_t>(output_channels_);
+  const int64_t queued_us = (static_cast<int64_t>(queued_frames_before) * 1000000LL) / output_rate_;
+  const auto implied_start = buffer_ts - std::chrono::microseconds(queued_us);
+  AnchorOrSteerPendingStart(implied_start, has_valid_qpc, discontinuity);
   pending_.insert(pending_.end(), static_cast<size_t>(samples) * output_channels_, 0);
   FlushPending();
 }
@@ -457,7 +530,19 @@ void WasapiAudioCapture::FlushPending() {
       pending_start_ts_ = std::chrono::steady_clock::now();
       pending_has_start_ = true;
     }
-    frame.timestamp = pending_start_ts_;
+    auto emit_ts = pending_start_ts_;
+    if (has_emitted_ts_) {
+      const auto prev_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          last_emitted_ts_.time_since_epoch());
+      const auto cur_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(emit_ts.time_since_epoch());
+      if (cur_us <= prev_us) {
+        emit_ts = std::chrono::steady_clock::time_point(prev_us + std::chrono::microseconds(1));
+      }
+    }
+    frame.timestamp = emit_ts;
+    last_emitted_ts_ = emit_ts;
+    has_emitted_ts_ = true;
     // Advance the timeline by exactly one frame so audio RTP timestamps track
     // the capture clock sample-for-sample (avoids per-frame jitter of ~10ms
     // that would otherwise show up as A/V sync wobble).
@@ -529,13 +614,28 @@ float WasapiAudioCapture::ReadSample(const BYTE* data, size_t index) const {
 }
 
 void WasapiAudioCapture::ConvertAndEmit(const BYTE* data, UINT32 frames, bool silent,
-                                        std::chrono::steady_clock::time_point buffer_ts) {
+                                        std::chrono::steady_clock::time_point buffer_ts,
+                                        std::chrono::steady_clock::time_point raw_buffer_ts,
+                                        bool has_valid_qpc, bool discontinuity) {
   if (frames == 0) return;
   buffers_window_++;
-  const double buffer_age_ms =
-      std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
-          std::chrono::steady_clock::now() - buffer_ts)
-          .count();
+  const auto now = std::chrono::steady_clock::now();
+  const int64_t raw_age_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(now - raw_buffer_ts).count();
+  if (has_valid_qpc) {
+    const double clamped_age = static_cast<double>(std::clamp<int64_t>(raw_age_us, -50000, 300000));
+    if (!have_buffer_age_ema_) {
+      raw_buffer_age_us_ema_ = clamped_age;
+      have_buffer_age_ema_ = true;
+    } else {
+      raw_buffer_age_us_ema_ = 0.9 * raw_buffer_age_us_ema_ + 0.1 * clamped_age;
+    }
+  }
+  const double buffer_age_ms = static_cast<double>(raw_age_us) / 1000.0;
+  if (discontinuity) {
+    carry_ = ResamplerCarry{};
+    silent_acc_ = 0;
+  }
   if (silent) {
     // Produce the equivalent output-frame count of silence. Report the level
     // too: an endpoint whose sessions are all playing silence (muted app,
@@ -545,18 +645,26 @@ void WasapiAudioCapture::ConvertAndEmit(const BYTE* data, UINT32 frames, bool si
     // audio at the source".
     TrackLevel(0.0f, buffer_age_ms);
     carry_ = ResamplerCarry{};
-    int out_frames =
-        static_cast<int>((static_cast<double>(frames) * output_rate_) / src_rate_ + 0.5);
-    EmitSilenceFrames(out_frames, buffer_ts);
+    silent_acc_ += static_cast<int64_t>(frames) * output_rate_;
+    const int out_frames = static_cast<int>(silent_acc_ / src_rate_);
+    silent_acc_ %= src_rate_;
+    EmitSilenceFrames(out_frames, buffer_ts, has_valid_qpc, discontinuity);
     return;
   }
   if (!data) return;
-  if (pending_.empty()) {
-    // First sample in the queue defines the capture time of the frame chunk
-    // that FlushPending will emit.
-    pending_start_ts_ = buffer_ts;
-    pending_has_start_ = true;
-  }
+  silent_acc_ = 0;
+
+  const bool using_resampler =
+      !(src_rate_ == output_rate_ && src_channels_ == output_channels_ && output_channels_ == 2 &&
+        (src_format_ == SrcFormat::kInt16 || src_format_ == SrcFormat::kFloat32));
+  const size_t queued_frames_before = pending_.size() / static_cast<size_t>(output_channels_);
+  const int64_t carry_offset_us =
+      (using_resampler && carry_.have_tail)
+          ? std::llround(carry_.pos * 1000000.0 / static_cast<double>(src_rate_))
+          : 0;
+  const int64_t queued_us = (static_cast<int64_t>(queued_frames_before) * 1000000LL) / output_rate_;
+  const auto implied_start = buffer_ts + std::chrono::microseconds(carry_offset_us - queued_us);
+  AnchorOrSteerPendingStart(implied_start, has_valid_qpc, discontinuity);
 
   // Fold one source frame down to stereo. Mono is duplicated; 5.0/5.1/7.1 use
   // the usual ITU-style fold-down (centre and surrounds at -3 dB, LFE dropped)
@@ -658,6 +766,15 @@ void WasapiAudioCapture::ReleaseStreamOnThread() {
     CloseHandle(capture_event_);
     capture_event_ = nullptr;
   }
+  pending_.clear();
+  pending_start_ts_ = {};
+  pending_has_start_ = false;
+  carry_ = ResamplerCarry{};
+  silent_acc_ = 0;
+  stream_latency_us_ = 0;
+  observed_period_us_ = 10000;
+  raw_buffer_age_us_ema_ = 0.0;
+  have_buffer_age_ema_ = false;
 }
 
 void WasapiAudioCapture::CleanupOnThread() {
@@ -667,10 +784,9 @@ void WasapiAudioCapture::CleanupOnThread() {
     notifier_.Reset();
     enumerator_.Reset();
   }
-  pending_.clear();
-  pending_start_ts_ = {};
-  pending_has_start_ = false;
-  carry_ = ResamplerCarry{};
+  last_emitted_ts_ = {};
+  has_emitted_ts_ = false;
+  last_packet_wall_ts_ = {};
   peak_window_ = 0.0f;
   age_sum_ms_ = 0.0;
   age_samples_ = 0;
@@ -689,6 +805,7 @@ bool WasapiAudioCapture::RestartOnThread() {
       const HRESULT hr = audio_client_->Start();
       if (SUCCEEDED(hr)) {
         carry_ = ResamplerCarry{};
+        last_packet_wall_ts_ = std::chrono::steady_clock::now();
         LOG_INFO << "WASAPI: capture moved to the new default playback device";
         return true;
       }
@@ -706,6 +823,13 @@ void WasapiAudioCapture::CaptureThreadMain() {
   // apartment.
   HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool com_held = SUCCEEDED(hr);
+  struct TimerPeriodGuard {
+    bool active = false;
+    TimerPeriodGuard() : active(timeBeginPeriod(1) == TIMERR_NOERROR) {}
+    ~TimerPeriodGuard() {
+      if (active) timeEndPeriod(1);
+    }
+  } timer_period_guard;
 
   init_ok_ = InitOnThread();
   // A failed setup publishes right away so Start() doesn't wait out its cap;
@@ -729,6 +853,8 @@ void WasapiAudioCapture::CaptureThreadMain() {
       // No retry: Start() cannot revive an invalidated client — recovery needs
       // a fresh Activate()/Initialize() against the current endpoint.
       init_ok_ = false;
+    } else {
+      last_packet_wall_ts_ = std::chrono::steady_clock::now();
     }
     init_done_ = true;
 
@@ -744,39 +870,64 @@ void WasapiAudioCapture::CaptureThreadMain() {
       DWORD wait = WaitForMultipleObjects(2, wait_handles, FALSE, kIdleWakeMs);
       if (wait == WAIT_OBJECT_0) break;  // stop_event_ signaled
       if (wait == WAIT_TIMEOUT) {
-        // Endpoint idle: WASAPI delivers no packets, so emit exactly the
-        // silence needed to keep the emission timeline on wall time. After a
-        // real buffer the flushed frame stamps are ~10-20 ms ahead of now
-        // (buffer age is negative), so a timeout that merely raced a live
-        // capture event emits nothing — otherwise silence would be added on
-        // top of the real audio and the receiver's byte queue would grow
-        // without bound. In genuine idle the 10 ms frame grid falls behind the
-        // ~10.5 ms wake cadence and whole frames are emitted to catch up, so
-        // the long-run rate stays exactly one frame per frame duration.
+        // Endpoint idle: wait for max(2 * observed_period_us_, 45 ms) since the
+        // last real packet before synthesizing silence so 10.16 / 10.67 / 20 ms
+        // WASAPI endpoints never race the 10 ms wake timeout.
         const auto now = std::chrono::steady_clock::now();
-        if (pending_start_ts_.time_since_epoch().count() == 0) {
-          // Session start only: never anchor in the past.
-          pending_start_ts_ = now;
+        const int64_t idle_grace_us = std::max<int64_t>(2 * observed_period_us_, 45000LL);
+        const int64_t since_packet_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(now - last_packet_wall_ts_)
+                .count();
+        if (since_packet_us < idle_grace_us) {
+          LogLevelWindow(now);
+          continue;
         }
+
+        const int64_t age_us = have_buffer_age_ema_ ? std::llround(raw_buffer_age_us_ema_) : 0;
+        auto raw_idle_target = now - std::chrono::microseconds(age_us);
+        if (raw_idle_target > now) {
+          raw_idle_target = now;
+        }
+        auto idle_target = raw_idle_target;
+        if (compensate_host_sink_latency_.load(std::memory_order_relaxed) &&
+            stream_latency_us_ > 0) {
+          idle_target += std::chrono::microseconds(stream_latency_us_);
+        }
+        const int offset_ms = audio_sync_offset_ms_.load(std::memory_order_relaxed);
+        if (offset_ms != 0) {
+          idle_target += std::chrono::milliseconds(offset_ms);
+        }
+
         const int frame_samples = FrameSamples();
         const auto frame_duration = FrameDuration();
-        int64_t frames = 0;
-        if (now > pending_start_ts_) {
-          frames = std::chrono::duration_cast<std::chrono::microseconds>(now - pending_start_ts_)
-                       .count() /
-                   frame_duration.count();
-          if (frames > 5) {
-            // Long stall: the missed silence is gone. Cap at 50 ms and let the
-            // timeline skip ahead rather than burst a backlog.
-            pending_start_ts_ = now - 5 * frame_duration;
-            frames = 5;
+        if (!pending_has_start_) {
+          if (has_emitted_ts_) {
+            pending_start_ts_ =
+                std::max(last_emitted_ts_ + frame_duration, idle_target - 4 * frame_duration);
+          } else {
+            pending_start_ts_ = idle_target;
           }
+          pending_has_start_ = true;
+        } else if (idle_target - pending_start_ts_ > 5 * frame_duration) {
+          pending_start_ts_ = idle_target - 4 * frame_duration;
         }
-        // Single call: FlushPending splits the inserted silence into separate
-        // 10 ms frames (stamped pending_start_ts_ + k*frame_duration) and
-        // already advances pending_start_ts_ by frames*frame_duration, so the
-        // timeline must not be advanced again here.
-        EmitSilenceFrames(static_cast<int>(frames) * frame_samples, pending_start_ts_);
+
+        int64_t frames = 0;
+        if (idle_target >= pending_start_ts_) {
+          frames = std::min<int64_t>(
+              5,
+              std::chrono::duration_cast<std::chrono::microseconds>(idle_target - pending_start_ts_)
+                          .count() /
+                      frame_duration.count() +
+                  1);
+        }
+        if (frames > 0) {
+          pending_.insert(pending_.end(),
+                          static_cast<size_t>(frames) * static_cast<size_t>(frame_samples) *
+                              static_cast<size_t>(output_channels_),
+                          0);
+          FlushPending();
+        }
         LogLevelWindow(now);
         continue;
       }
@@ -796,8 +947,8 @@ void WasapiAudioCapture::CaptureThreadMain() {
         UINT32 num_frames = 0;
         DWORD flags = 0;
         UINT64 qpc_position = 0;
-        // pu64QPCPosition is the QPC time at which the first sample in the
-        // buffer was rendered. Using it (instead of "now") makes the audio
+        // pu64QPCPosition is the 100-ns QPC time at which the first sample in
+        // the buffer was rendered. Using it (instead of "now") makes the audio
         // RTP timestamp reflect the source timeline, matching the video
         // frame's DXGI LastPresentTime.
         hr = capture_client_->GetBuffer(&data, &num_frames, &flags, nullptr, &qpc_position);
@@ -816,42 +967,38 @@ void WasapiAudioCapture::CaptureThreadMain() {
           device_changed_ = true;
           break;
         }
+        const auto packet_now = std::chrono::steady_clock::now();
+        last_packet_wall_ts_ = packet_now;
         // TIMESTAMP_ERROR means qpc_position cannot be trusted (glitch or
         // resync); projecting the RTP timeline from it would be wrong, so fall
         // back to "now" like the cursor-only video path does.
         const bool ts_bad = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0;
-        auto buffer_ts = (qpc_position != 0 && !ts_bad) ? QpcTicksToSteadyClock(qpc_position)
-                                                        : std::chrono::steady_clock::now();
-        if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
-          // The engine dropped or reordered frames, so the queued samples no
-          // longer continue into this buffer: the projection state
-          // (pending_start_ts_ / carry_) belongs to a timeline that
-          // ended. Re-anchor it to this buffer's own stamp instead of dropping
-          // the queue, which would strand a source whose packet converts to
-          // less than one frame. Rate limited (5s window, like the level
-          // diagnostics): a struggling endpoint sets this on every packet.
-          const auto now = std::chrono::steady_clock::now();
-          if (last_discontinuity_log_.time_since_epoch().count() == 0 ||
-              now - last_discontinuity_log_ >= std::chrono::seconds(5)) {
-            LOG_WARN << "WASAPI: loopback data discontinuity — re-anchoring audio timeline";
-            last_discontinuity_log_ = now;
-          }
-          if (pending_.empty()) {
-            // An empty queue anchors natively: ConvertAndEmit's first-sample
-            // path stamps it at buffer_ts.
-            pending_has_start_ = false;
-          } else {
-            // Restamp the partial queue to end where this buffer starts, so
-            // the frames that follow project from buffer_ts, not the old
-            // anchor.
-            const int64_t queued_us = 1000000LL * static_cast<int64_t>(pending_.size()) /
-                                      (static_cast<int64_t>(output_channels_) * output_rate_);
-            pending_start_ts_ = buffer_ts - std::chrono::microseconds(queued_us);
-            pending_has_start_ = true;
-          }
-          carry_ = ResamplerCarry{};
+        const bool has_valid_qpc = (qpc_position != 0 && !ts_bad);
+        const auto raw_buffer_ts = has_valid_qpc ? Qpc100nsToSteadyClock(qpc_position) : packet_now;
+        auto buffer_ts = raw_buffer_ts;
+        if (compensate_host_sink_latency_.load(std::memory_order_relaxed) &&
+            stream_latency_us_ > 0) {
+          buffer_ts += std::chrono::microseconds(stream_latency_us_);
         }
-        ConvertAndEmit(data, num_frames, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0, buffer_ts);
+        const int offset_ms = audio_sync_offset_ms_.load(std::memory_order_relaxed);
+        if (offset_ms != 0) {
+          buffer_ts += std::chrono::milliseconds(offset_ms);
+        }
+        const bool discontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+        if (discontinuity) {
+          if (last_discontinuity_log_.time_since_epoch().count() == 0 ||
+              packet_now - last_discontinuity_log_ >= std::chrono::seconds(5)) {
+            LOG_WARN << "WASAPI: loopback data discontinuity — re-anchoring audio timeline";
+            last_discontinuity_log_ = packet_now;
+          }
+        }
+        ConvertAndEmit(data,
+                       num_frames,
+                       (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0,
+                       buffer_ts,
+                       raw_buffer_ts,
+                       has_valid_qpc,
+                       discontinuity);
         capture_client_->ReleaseBuffer(num_frames);
         const HRESULT next_hr = capture_client_->GetNextPacketSize(&packet_length);
         if (next_hr == AUDCLNT_E_DEVICE_INVALIDATED) {

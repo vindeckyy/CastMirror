@@ -29,6 +29,14 @@ struct RtcpReportBlock {
   double rtt_ms = 0.0;
 };
 
+struct CastStreamFeedback {
+  uint32_t sender_ssrc = 0;
+  uint32_t checkpoint_frame_id = 0;
+  int current_playout_delay_ms = 400;
+  bool has_playout_delay = false;
+  std::vector<uint32_t> acked_frame_ids;
+};
+
 struct RtcpFeedback {
   // SSRC of the sender of the RTCP packet this feedback came from (the
   // receiver's own SSRC). A receiver report never names a media SSRC here, so
@@ -59,6 +67,8 @@ struct RtcpFeedback {
   // block for its own SSRC instead of assuming the first one is it.
   uint32_t report_ssrc = 0;
   std::vector<RtcpReportBlock> report_blocks;
+  // Per-stream CAST/CST2 feedback blocks parsed from PT 206 in this datagram.
+  std::vector<CastStreamFeedback> cast_blocks;
 };
 
 class RtcpParser {
@@ -69,6 +79,13 @@ class RtcpParser {
   static bool ParseCompoundPacket(const uint8_t* data, size_t length,
                                   const std::map<uint32_t, uint32_t>& last_frame_by_ssrc,
                                   RtcpFeedback& out_feedback);
+
+  static bool ParseCompoundPacket(const uint8_t* data, size_t length, uint32_t last_sent_frame_id,
+                                  uint32_t ntp_mid32_now, RtcpFeedback& out_feedback);
+
+  static bool ParseCompoundPacket(const uint8_t* data, size_t length,
+                                  const std::map<uint32_t, uint32_t>& last_frame_by_ssrc,
+                                  uint32_t ntp_mid32_now, RtcpFeedback& out_feedback);
 };
 
 }  // namespace castcore

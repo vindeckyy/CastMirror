@@ -1,12 +1,15 @@
 #include "castcore/video_encoder_mf.h"
 #include "castcore/logger.h"
+#include <algorithm>
 
 #if defined(_WIN32)
 #include <codecapi.h>
 #include <mferror.h>
-#include <algorithm>
 #include <chrono>
+#include <climits>
+#include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -32,8 +35,12 @@ void MediaFoundationVideoEncoder::Cleanup() {
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     for (int drained = 0; drained < 8 && (!async_mft_ || have_output_ > 0); ++drained) {
       EncodedFrame tail;
-      if (!DrainOutput(tail)) break;
-      if (async_mft_) --have_output_;
+      bool need_more_input = false;
+      if (!DrainOutput(tail, nullptr, &need_more_input)) {
+        if (async_mft_ && need_more_input && have_output_ > 0) --have_output_;
+        break;
+      }
+      if (async_mft_ && have_output_ > 0) --have_output_;
     }
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
   }
@@ -60,6 +67,8 @@ void MediaFoundationVideoEncoder::Cleanup() {
   async_mft_ = false;
   event_gen_.Reset();
   need_input_ = have_output_ = 0;
+  pending_meta_.clear();
+  last_submitted_100ns_ = 0;
   sequence_header_.clear();
 #endif
 }
@@ -127,9 +136,11 @@ void MediaFoundationVideoEncoder::EnableAsyncMode() {
   }
 }
 
-void MediaFoundationVideoEncoder::PumpEvents(int wait_ms) {
+void MediaFoundationVideoEncoder::PumpEventsUntil(int wait_ms, bool wait_for_input,
+                                                  bool wait_for_output) {
   if (!event_gen_) return;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+  const int clamped_ms = std::max(wait_ms, 0);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped_ms);
   for (;;) {
     Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
     HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
@@ -143,12 +154,26 @@ void MediaFoundationVideoEncoder::PumpEvents(int wait_ms) {
       continue;  // keep draining whatever is queued
     }
     if (hr != MF_E_NO_EVENTS_AVAILABLE) return;  // generator shut down or failed
-    if (wait_ms <= 0 || need_input_ > 0 || have_output_ > 0 ||
-        std::chrono::steady_clock::now() >= deadline) {
+    const bool ready = (wait_for_input && need_input_ > 0) || (wait_for_output && have_output_ > 0);
+    if (clamped_ms <= 0 || ready || std::chrono::steady_clock::now() >= deadline) {
       return;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+}
+
+void MediaFoundationVideoEncoder::PumpEvents(int wait_ms) {
+  PumpEventsUntil(wait_ms, /*wait_for_input=*/true, /*wait_for_output=*/true);
+}
+
+void MediaFoundationVideoEncoder::PumpForInput(int wait_ms) {
+  PumpEventsUntil(wait_ms, /*wait_for_input=*/true, /*wait_for_output=*/false);
+}
+
+void MediaFoundationVideoEncoder::PumpForOutput(int wait_ms) {
+  // Cap warmup wait at 8 ms so an MFT buffering 1-2 frames never stalls the
+  // video encode thread for 50 ms per frame and overruns the capture mailbox.
+  PumpEventsUntil(std::min(wait_ms, 8), /*wait_for_input=*/false, /*wait_for_output=*/true);
 }
 
 void MediaFoundationVideoEncoder::CaptureSequenceHeader() {
@@ -257,6 +282,7 @@ bool MediaFoundationVideoEncoder::Initialize(const VideoEncoderConfig& config) {
   config_.width = std::max(2, config_.width & ~1);
   config_.height = std::max(2, config_.height & ~1);
   next_frame_id_ = 0;
+  rtp_clock_origin_ = {};
   rtp_clock_origin_set_ = false;
   is_hardware_ = false;
 
@@ -338,10 +364,16 @@ bool MediaFoundationVideoEncoder::Reconfigure(const VideoEncoderConfig& config) 
   bool saved_origin_set = rtp_clock_origin_set_;
 
   bool ok = Initialize(config);
+  if (!ok) {
+    return false;
+  }
   next_frame_id_ = saved_fid;
   rtp_clock_origin_ = saved_origin;
   rtp_clock_origin_set_ = saved_origin_set;
-  return ok;
+  if (saved_fid > 0) {
+    force_keyframe_ = true;
+  }
+  return true;
 }
 
 #if defined(_WIN32)
@@ -404,8 +436,9 @@ void MediaFoundationVideoEncoder::RefreshOutputStreamInfo() {
   // means "unspecified", so fall back to a generous frame-sized bound; an
   // undersized buffer is still handled by the MF_E_BUFFER_TOO_SMALL retry.
   if (!output_provides_samples_ && output_buffer_size_ == 0) {
+    const int64_t frame_bytes = static_cast<int64_t>(config_.width) * config_.height;
     output_buffer_size_ =
-        std::max<DWORD>(output_info_.cbSize, static_cast<DWORD>(config_.width * config_.height));
+        std::max<DWORD>(output_info_.cbSize, static_cast<DWORD>(std::max<int64_t>(frame_bytes, 0)));
   }
 }
 
@@ -421,106 +454,175 @@ bool MediaFoundationVideoEncoder::EnsureOutputBuffer() {
   return true;
 }
 
-bool MediaFoundationVideoEncoder::DrainOutput(EncodedFrame& out_encoded_frame) {
+bool MediaFoundationVideoEncoder::DrainOutput(EncodedFrame& out_encoded_frame,
+                                              int64_t* out_sample_time_100ns,
+                                              bool* out_need_more_input) {
+  if (out_sample_time_100ns) {
+    *out_sample_time_100ns = -1;
+  }
+  if (out_need_more_input) {
+    *out_need_more_input = false;
+  }
   // Encoder MFTs generally do not provide output samples (no
   // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES), so ProcessOutput requires a
   // caller-allocated sample sized per GetOutputStreamInfo. Both the sizing and
   // the allocation are cached, so a steady stream allocates nothing per frame.
-  Microsoft::WRL::ComPtr<IMFSample> mft_owned_sample;
-  MFT_OUTPUT_DATA_BUFFER out{};
-  out.dwStreamID = output_stream_id_;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    Microsoft::WRL::ComPtr<IMFSample> mft_owned_sample;
+    MFT_OUTPUT_DATA_BUFFER out{};
+    out.dwStreamID = output_stream_id_;
 
-  if (!output_provides_samples_) {
-    if (!EnsureOutputBuffer()) return false;
-    out.pSample = output_sample_.Get();
-  }
-
-  DWORD status = 0;
-  HRESULT hr = mft_->ProcessOutput(0, 1, &out, &status);
-  // pEvents is an IMFCollection the transform hands over a reference to, not a
-  // CoTaskMem block: CoTaskMemFree both leaked that reference and freed a
-  // pointer that was never allocated with CoTaskMemAlloc.
-  if (out.pEvents) {
-    out.pEvents->Release();
-    out.pEvents = nullptr;
-  }
-
-  if (hr == MF_E_BUFFERTOOSMALL) {
-    // MFT_OUTPUT_DATA_BUFFER carries no size field, and the transform does not
-    // report the capacity it needs, so grow geometrically and retry. cbSize is
-    // the documented bound and normally sufficient; this only covers an MFT
-    // that under-reports it (or one very large first frame). Bounded so a
-    // pathological transform cannot spin allocating.
-    //
-    // `out.pSample` is deliberately NOT reused after the retry: growing the
-    // buffer releases the old sample, so that pointer would dangle. The retry
-    // keeps its own output data buffer and only the winning sample is reported.
-    Microsoft::WRL::ComPtr<IMFSample> produced;
-    for (int attempt = 0; attempt < 3 && !output_provides_samples_; ++attempt) {
-      const DWORD grown = output_buffer_size_ + output_buffer_size_ / 2;
-      output_buffer_size_ = std::max<DWORD>(grown, output_buffer_size_ + 4096);
-      output_sample_.Reset();
+    if (!output_provides_samples_) {
       if (!EnsureOutputBuffer()) return false;
-
-      MFT_OUTPUT_DATA_BUFFER retry{};
-      retry.dwStreamID = output_stream_id_;
-      retry.pSample = output_sample_.Get();
-      status = 0;
-      hr = mft_->ProcessOutput(0, 1, &retry, &status);
-      if (retry.pEvents) {
-        retry.pEvents->Release();
-        retry.pEvents = nullptr;
-      }
-      if (hr == MF_E_BUFFERTOOSMALL) continue;
-      if (SUCCEEDED(hr) && retry.pSample) produced = retry.pSample;
-      break;
+      out.pSample = output_sample_.Get();
     }
+
+    DWORD status = 0;
+    HRESULT hr = mft_->ProcessOutput(0, 1, &out, &status);
+    // pEvents is an IMFCollection the transform hands over a reference to, not a
+    // CoTaskMem block: CoTaskMemFree both leaked that reference and freed a
+    // pointer that was never allocated with CoTaskMemAlloc.
+    if (out.pEvents) {
+      out.pEvents->Release();
+      out.pEvents = nullptr;
+    }
+
     if (hr == MF_E_BUFFERTOOSMALL) {
-      LOG_WARN << "MFT output buffer still too small at " << output_buffer_size_
-               << " bytes; dropping this frame";
+      // MFT_OUTPUT_DATA_BUFFER carries no size field, and the transform does not
+      // report the capacity it needs, so grow geometrically and retry. cbSize is
+      // the documented bound and normally sufficient; this only covers an MFT
+      // that under-reports it (or one very large first frame). Bounded so a
+      // pathological transform cannot spin allocating.
+      //
+      // `out.pSample` is deliberately NOT reused after the retry: growing the
+      // buffer releases the old sample, so that pointer would dangle. The retry
+      // keeps its own output data buffer and only the winning sample is reported.
+      Microsoft::WRL::ComPtr<IMFSample> produced;
+      for (int grow = 0; grow < 3 && !output_provides_samples_; ++grow) {
+        const DWORD grown = output_buffer_size_ + output_buffer_size_ / 2;
+        output_buffer_size_ = std::max<DWORD>(grown, output_buffer_size_ + 4096);
+        output_sample_.Reset();
+        if (!EnsureOutputBuffer()) return false;
+
+        MFT_OUTPUT_DATA_BUFFER retry{};
+        retry.dwStreamID = output_stream_id_;
+        retry.pSample = output_sample_.Get();
+        status = 0;
+        hr = mft_->ProcessOutput(0, 1, &retry, &status);
+        if (retry.pEvents) {
+          retry.pEvents->Release();
+          retry.pEvents = nullptr;
+        }
+        if (hr == MF_E_BUFFERTOOSMALL) continue;
+        if (SUCCEEDED(hr) && retry.pSample) produced = retry.pSample;
+        break;
+      }
+      if (hr == MF_E_BUFFERTOOSMALL) {
+        LOG_WARN << "MFT output buffer still too small at " << output_buffer_size_
+                 << " bytes; dropping this frame";
+        return false;
+      }
+      if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+        if (out_need_more_input) *out_need_more_input = true;
+        return false;
+      }
+      if (FAILED(hr) || !produced) return false;
+      return CopyOutputSample(produced.Get(), out_encoded_frame, out_sample_time_100ns);
+    }
+
+    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+      if (out_need_more_input) *out_need_more_input = true;
       return false;
     }
-    if (FAILED(hr) || !produced) return false;
-    return CopyOutputSample(produced.Get(), out_encoded_frame);
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+      // Re-select an available output type (e.g. after a bitrate change) and
+      // refresh the output stream info — the buffer size may have changed.
+      for (DWORD i = 0;; ++i) {
+        Microsoft::WRL::ComPtr<IMFMediaType> mt;
+        if (FAILED(mft_->GetOutputAvailableType(output_stream_id_, i, &mt))) break;
+        if (SUCCEEDED(mft_->SetOutputType(output_stream_id_, mt.Get(), 0))) break;
+      }
+      // The negotiated type can change the required size, so drop the cached
+      // sample and re-derive it rather than writing into the old capacity.
+      output_sample_.Reset();
+      output_buffer_size_ = 0;
+      RefreshOutputStreamInfo();
+      // The SPS/PPS live on the output type that just changed, so re-read them:
+      // CopyOutputSample prepends this blob to key frames that carry no SPS of
+      // their own, and the previous type's parameters would make them
+      // undecodable whenever the change altered them.
+      CaptureSequenceHeader();
+      // Immediately retry ProcessOutput() so the sample already ready in the MFT
+      // is not stranded until the next frame.
+      continue;
+    }
+    if (FAILED(hr) || !out.pSample) {
+      return false;
+    }
+    if (output_provides_samples_) {
+      // The MFT allocated this sample; ProcessOutput handed us the reference, so
+      // hold it until the copy below is done or it leaks.
+      mft_owned_sample.Attach(
+          out.pSample);  // adopt, don't AddRef: that would leak one sample per frame
+    }
+    return CopyOutputSample(out.pSample, out_encoded_frame, out_sample_time_100ns);
+  }
+  return false;
+}
+
+bool MediaFoundationVideoEncoder::DrainAndFinalizeFrame(
+    EncodedFrame& out_encoded_frame, bool want_key_fallback,
+    std::chrono::steady_clock::time_point fallback_capture_time, uint32_t fallback_rtp_ts,
+    bool* out_need_more_input) {
+  int64_t sample_time_100ns = -1;
+  if (!DrainOutput(out_encoded_frame, &sample_time_100ns, out_need_more_input)) {
+    return false;
   }
 
-  if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-    return false;
-  }
-  if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-    // Re-select an available output type (e.g. after a bitrate change) and
-    // refresh the output stream info — the buffer size may have changed.
-    for (DWORD i = 0;; ++i) {
-      Microsoft::WRL::ComPtr<IMFMediaType> mt;
-      if (FAILED(mft_->GetOutputAvailableType(output_stream_id_, i, &mt))) break;
-      if (SUCCEEDED(mft_->SetOutputType(output_stream_id_, mt.Get(), 0))) break;
+  const uint32_t current_fid = next_frame_id_++;
+  PendingFrameMeta matched{};
+  bool found = false;
+  if (sample_time_100ns > 0) {
+    auto it = std::find_if(
+        pending_meta_.begin(), pending_meta_.end(), [sample_time_100ns](const PendingFrameMeta& m) {
+          return m.pts_100ns == sample_time_100ns;
+        });
+    if (it != pending_meta_.end()) {
+      matched = *it;
+      pending_meta_.erase(pending_meta_.begin(), std::next(it));
+      found = true;
     }
-    // The negotiated type can change the required size, so drop the cached
-    // sample and re-derive it rather than writing into the old capacity.
-    output_sample_.Reset();
-    output_buffer_size_ = 0;
-    RefreshOutputStreamInfo();
-    // The SPS/PPS live on the output type that just changed, so re-read them:
-    // CopyOutputSample prepends this blob to key frames that carry no SPS of
-    // their own, and the previous type's parameters would make them
-    // undecodable whenever the change altered them.
-    CaptureSequenceHeader();
-    return false;
   }
-  if (FAILED(hr) || !out.pSample) {
-    return false;
+  if (!found && !pending_meta_.empty()) {
+    // Strictly FIFO fallback when an MFT strips or alters SampleTime
+    // (CODECAPI_AVEncMPVDefaultBPictureCount is configured to 0).
+    matched = pending_meta_.front();
+    pending_meta_.pop_front();
+    found = true;
   }
-  if (output_provides_samples_) {
-    // The MFT allocated this sample; ProcessOutput handed us the reference, so
-    // hold it until the copy below is done or it leaks.
-    mft_owned_sample.Attach(
-        out.pSample);  // adopt, don't AddRef: that would leak one sample per frame
+
+  const bool requested_key = found ? matched.requested_key : want_key_fallback;
+  const bool is_key = out_encoded_frame.dependency == FrameDependency::kKeyFrame;
+  if (requested_key && !is_key) {
+    LOG_WARN << "Forced IDR request did not produce a keyframe (frame " << current_fid << ")";
   }
-  return CopyOutputSample(out.pSample, out_encoded_frame);
+
+  out_encoded_frame.frame_id = current_fid;
+  out_encoded_frame.referenced_frame_id =
+      (is_key || current_fid == 0) ? current_fid : (current_fid - 1);
+  out_encoded_frame.capture_time = found ? matched.capture_time : fallback_capture_time;
+  out_encoded_frame.rtp_timestamp = found ? matched.rtp_timestamp : fallback_rtp_ts;
+  const int delay_ms = config_.playout_delay_ms > 0 ? config_.playout_delay_ms : 200;
+  out_encoded_frame.playout_delay = std::chrono::milliseconds(delay_ms);
+  return true;
 }
 
 bool MediaFoundationVideoEncoder::CopyOutputSample(IMFSample* sample,
-                                                   EncodedFrame& out_encoded_frame) {
+                                                   EncodedFrame& out_encoded_frame,
+                                                   int64_t* out_sample_time_100ns) {
+  if (out_sample_time_100ns) {
+    *out_sample_time_100ns = -1;
+  }
   if (sample == nullptr) return false;
   Microsoft::WRL::ComPtr<IMFMediaBuffer> buffer;
   if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || !buffer) return false;
@@ -529,16 +631,19 @@ bool MediaFoundationVideoEncoder::CopyOutputSample(IMFSample* sample,
   if (FAILED(buffer->Lock(&data, nullptr, &len)) || data == nullptr) return false;
   // One picture per call. Assigning rather than appending keeps a stray extra
   // output sample from being packed behind this frame's RTP timestamp.
-  out_encoded_frame.data.assign(data, data + len);
+  if (len > 0) {
+    out_encoded_frame.data.assign(data, data + len);
+  } else {
+    out_encoded_frame.data.clear();
+  }
   buffer->Unlock();
-  // MFTs carry the input sample time through to the output. An MFT that holds
-  // a frame back hands out an earlier picture than the one just submitted, and
-  // only this time says which; zero means the MFT did not set it (no real frame
-  // lands on the origin, which is latched before capture starts).
-  LONGLONG sample_time = 0;
-  if (SUCCEEDED(sample->GetSampleTime(&sample_time)) && sample_time > 0) {
-    out_encoded_frame.capture_time =
-        rtp_clock_origin_ + std::chrono::microseconds(sample_time / 10);
+  // Return raw MFT SampleTime in 100-ns units (-1 if missing or <= 0) so
+  // DrainAndFinalizeFrame can resolve the original submitted frame metadata.
+  if (out_sample_time_100ns) {
+    LONGLONG sample_time = 0;
+    if (SUCCEEDED(sample->GetSampleTime(&sample_time)) && sample_time > 0) {
+      *out_sample_time_100ns = static_cast<int64_t>(sample_time);
+    }
   }
   UINT32 clean = 0;
   if (SUCCEEDED(sample->GetUINT32(MFSampleExtension_CleanPoint, &clean)) && clean) {
@@ -550,6 +655,8 @@ bool MediaFoundationVideoEncoder::CopyOutputSample(IMFSample* sample,
       out_encoded_frame.data.insert(
           out_encoded_frame.data.begin(), sequence_header_.begin(), sequence_header_.end());
     }
+  } else {
+    out_encoded_frame.dependency = FrameDependency::kDependent;
   }
   return true;
 }
@@ -563,26 +670,28 @@ bool MediaFoundationVideoEncoder::Encode(const CapturedVideoFrame& frame,
   return false;
 #else
   if (!mft_) return false;
-  uint32_t current_fid = next_frame_id_;
-  bool want_key = force_keyframe_.exchange(false) || current_fid == 0;
+  const bool want_key = force_keyframe_.exchange(false) || next_frame_id_ == 0;
 
   if (!rtp_clock_origin_set_) {
     rtp_clock_origin_ = frame.timestamp;
     rtp_clock_origin_set_ = true;
   }
-  auto elapsed =
-      std::chrono::duration_cast<std::chrono::microseconds>(frame.timestamp - rtp_clock_origin_);
-  if (elapsed.count() < 0) {
-    elapsed = std::chrono::microseconds(0);
-  }
+  const auto effective_ts = std::max(frame.timestamp, rtp_clock_origin_);
+  const int64_t elapsed_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(effective_ts - rtp_clock_origin_)
+          .count();
+  const uint32_t rtp_ts = static_cast<uint32_t>((elapsed_us * 90) / 1000);
+  // Guaranteed >= 1 and strictly monotonic so CopyOutputSample's sample_time > 0
+  // check never drops frame 0 and pending_meta_ keys stay unique.
+  const int64_t ts_100ns =
+      std::max<int64_t>({int64_t{1}, elapsed_us * 10LL, last_submitted_100ns_ + 1});
 
   // The MFT copies the input sample during ProcessInput, so one buffer and one
   // sample serve every frame: the conversion writes straight into the locked
   // media buffer and there is no per-frame allocation or intermediate copy.
   // Frame ids are assigned only to frames that actually come out of the
   // encoder. Advancing the counter on a miss left a hole the next dependent
-  // frame pointed at, so the receiver stalled until the next key frame. After
-  // any miss the following frame is a key frame instead.
+  // frame pointed at, so the receiver stalled until the next key frame.
   if (!EnsureInputBuffer()) {
     force_keyframe_ = true;
     return false;
@@ -604,8 +713,7 @@ bool MediaFoundationVideoEncoder::Encode(const CapturedVideoFrame& frame,
     return false;
   }
 
-  int64_t pts_100ns = elapsed.count() * 10;
-  input_sample_->SetSampleTime(pts_100ns);
+  input_sample_->SetSampleTime(static_cast<LONGLONG>(ts_100ns));
   input_sample_->SetSampleDuration(10000000LL / std::max(config_.framerate, 1));
 
   if (want_key && codec_api_) {
@@ -616,39 +724,46 @@ bool MediaFoundationVideoEncoder::Encode(const CapturedVideoFrame& frame,
     codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
   }
 
+  // A finished picture drained before or during MF_E_NOTACCEPTING recovery.
+  EncodedFrame drained;
+  bool have_drained = false;
   if (async_mft_) {
     // The MFT announces readiness for input; submitting earlier is an error.
     PumpEvents(50);
+    if (need_input_ <= 0 && have_output_ > 0) {
+      bool need_more_input = false;
+      have_drained =
+          DrainAndFinalizeFrame(drained, want_key, effective_ts, rtp_ts, &need_more_input);
+      if ((have_drained || need_more_input) && have_output_ > 0) {
+        --have_output_;
+      }
+      if (have_drained) {
+        PumpForInput(50);
+      }
+    }
     if (need_input_ <= 0) {
       LOG_WARN << "Async MFT did not request input within 50 ms";
       force_keyframe_ = true;
+      if (have_drained) {
+        out_encoded_frame = std::move(drained);
+        return true;
+      }
       return false;
     }
     --need_input_;
   }
   HRESULT hr = mft_->ProcessInput(input_stream_id_, input_sample_.Get(), 0);
-  // A finished picture that has to be emitted in place of the input this call
-  // could not hand over; see the MF_E_NOTACCEPTING recovery below.
-  EncodedFrame drained;
-  bool have_drained = false;
-  if (hr == MF_E_NOTACCEPTING) {
-    // The encoder's input queue is full, so this input was rejected. Keep the
-    // picture the transform has finished instead of dropping it: the coded
-    // reference chain runs through it, and referenced_frame_id is derived from
-    // the id counter, so a hole would leave the next dependent frame naming a
-    // picture the receiver never got — it would decode nothing until the next
-    // IDR. Emitting it here costs one capture frame, which the caller already
-    // tolerates for a latency warmup.
-    have_drained = DrainOutput(drained);
-    if (have_drained && async_mft_ && have_output_ > 0) {
+  if (hr == MF_E_NOTACCEPTING && !have_drained) {
+    // The encoder's input queue is full, so drain the finished frame first and
+    // resolve its metadata against pending_meta_ BEFORE pushing this new input.
+    bool need_more_input = false;
+    have_drained = DrainAndFinalizeFrame(drained, want_key, effective_ts, rtp_ts, &need_more_input);
+    if (async_mft_ && (have_drained || need_more_input) && have_output_ > 0) {
       --have_output_;
     }
     hr = mft_->ProcessInput(input_stream_id_, input_sample_.Get(), 0);
   }
-  // Withdraw the request only after the input has been accepted. Clearing it
-  // before the retry submitted the input without the forced IDR, and
-  // force_keyframe_ had already been consumed above, so a ForceKeyFrame()
-  // (after a reconfigure, or for loss recovery) was silently lost.
+  // Withdraw the request only after the input has been accepted.
   if (want_key && codec_api_) {
     VARIANT v;
     VariantInit(&v);
@@ -659,57 +774,43 @@ bool MediaFoundationVideoEncoder::Encode(const CapturedVideoFrame& frame,
   if (FAILED(hr)) {
     LOG_WARN << "MFT ProcessInput failed: hr=0x" << std::hex << hr << std::dec;
     force_keyframe_ = true;
-    return false;
-  }
-
-  out_encoded_frame.dependency = FrameDependency::kDependent;
-  out_encoded_frame.data.clear();
-  out_encoded_frame.capture_time = frame.timestamp;  // CopyOutputSample refines it
-  bool have_output = false;
-  if (have_drained) {
-    // The drained picture was produced from an earlier input and the transform
-    // still holds the one just accepted, so this keeps output in submission
-    // order and spends the id on the picture that is actually emitted.
-    out_encoded_frame = std::move(drained);
-    have_output = true;
-  } else {
-    if (async_mft_) {
-      PumpEvents(50);
-      if (have_output_ <= 0) {
-        force_keyframe_ = true;  // input was consumed; make the next frame self-contained
-        return false;
-      }
-      --have_output_;
+    if (have_drained) {
+      out_encoded_frame = std::move(drained);
+      return true;
     }
-    have_output = DrainOutput(out_encoded_frame);
-  }
-  if (!have_output) {
-    // The MFT buffered the input (latency warmup); no packet this call, and no
-    // frame id is spent on it.
     return false;
   }
-  ++next_frame_id_;
 
-  bool is_key = out_encoded_frame.dependency == FrameDependency::kKeyFrame;
-  // An MFT with any latency returns an earlier input's picture, so this call's
-  // request only says something about the picture that carries this input's
-  // capture time. Comparing against any other picture warned on every
-  // legitimate forced key frame, and never checked the frame that got the IDR.
-  if (want_key && !is_key && out_encoded_frame.capture_time == frame.timestamp) {
-    LOG_WARN << "Forced IDR request did not produce a keyframe (frame " << current_fid << ")";
+  last_submitted_100ns_ = ts_100ns;
+  if (pending_meta_.size() >= kMaxPendingMeta) {
+    LOG_WARN << "Pending MF frame metadata queue exceeded " << kMaxPendingMeta
+             << " entries; dropping oldest metadata";
+    pending_meta_.pop_front();
+  }
+  pending_meta_.push_back({ts_100ns, effective_ts, rtp_ts, want_key});
+
+  if (have_drained) {
+    // The drained picture was produced from an earlier input and already
+    // finalized against pending_meta_; keep output strictly in submission order.
+    out_encoded_frame = std::move(drained);
+    return true;
   }
 
-  out_encoded_frame.frame_id = current_fid;
-  out_encoded_frame.referenced_frame_id =
-      (is_key || current_fid == 0) ? current_fid : (current_fid - 1);
-  int64_t rtp_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                       out_encoded_frame.capture_time - rtp_clock_origin_)
-                       .count();
-  if (rtp_us < 0) rtp_us = 0;
-  out_encoded_frame.rtp_timestamp = static_cast<uint32_t>((rtp_us * 90) / 1000);
-  int delay_ms = config_.playout_delay_ms > 0 ? config_.playout_delay_ms : 200;
-  out_encoded_frame.playout_delay = std::chrono::milliseconds(delay_ms);
-  return true;
+  if (async_mft_) {
+    PumpForOutput(8);
+    if (have_output_ <= 0) {
+      // ProcessInput succeeded; the MFT is buffering during warmup. Never set
+      // force_keyframe_ = true here, which would cause a continuous IDR storm.
+      return false;
+    }
+  }
+  bool need_more_input = false;
+  const bool have_output =
+      DrainAndFinalizeFrame(out_encoded_frame, want_key, effective_ts, rtp_ts, &need_more_input);
+  if (async_mft_ && (have_output || need_more_input) && have_output_ > 0) {
+    --have_output_;
+  }
+  return have_output;
 #endif
 }
 
@@ -724,14 +825,65 @@ void MediaFoundationVideoEncoder::SetBitrate(uint32_t bitrate_kbps) {
     VARIANT v;
     VariantInit(&v);
     v.vt = VT_UI4;
-    v.ulVal = bitrate_kbps * 1000;
+    v.ulVal = static_cast<ULONG>(
+        std::min<uint64_t>(static_cast<uint64_t>(bitrate_kbps) * 1000ULL, ULONG_MAX));
     codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
   }
 #endif
 }
 
 void MediaFoundationVideoEncoder::SetFramerate(int fps) {
-  if (fps > 0) config_.framerate = fps;
+  if (fps <= 0 || fps == config_.framerate) return;
+  config_.framerate = fps;
+#if defined(_WIN32)
+  if (!mft_) return;
+
+  auto try_update_rate = [this, fps]() -> bool {
+    Microsoft::WRL::ComPtr<IMFMediaType> cur_out;
+    Microsoft::WRL::ComPtr<IMFMediaType> cur_in;
+    if (FAILED(mft_->GetOutputCurrentType(output_stream_id_, &cur_out)) || !cur_out) return false;
+    if (FAILED(mft_->GetInputCurrentType(input_stream_id_, &cur_in)) || !cur_in) return false;
+
+    Microsoft::WRL::ComPtr<IMFMediaType> new_out;
+    Microsoft::WRL::ComPtr<IMFMediaType> new_in;
+    if (FAILED(MFCreateMediaType(&new_out)) || FAILED(cur_out->CopyAllItems(new_out.Get()))) {
+      return false;
+    }
+    if (FAILED(MFCreateMediaType(&new_in)) || FAILED(cur_in->CopyAllItems(new_in.Get()))) {
+      return false;
+    }
+    if (FAILED(MFSetAttributeRatio(new_out.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1))) {
+      return false;
+    }
+    if (FAILED(MFSetAttributeRatio(new_in.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1))) {
+      return false;
+    }
+    if (FAILED(mft_->SetOutputType(output_stream_id_, new_out.Get(), MFT_SET_TYPE_TEST_ONLY))) {
+      return false;
+    }
+    if (FAILED(mft_->SetInputType(input_stream_id_, new_in.Get(), MFT_SET_TYPE_TEST_ONLY))) {
+      return false;
+    }
+    if (FAILED(mft_->SetOutputType(output_stream_id_, new_out.Get(), 0))) {
+      return false;
+    }
+    if (FAILED(mft_->SetInputType(input_stream_id_, new_in.Get(), 0))) {
+      return false;
+    }
+    output_sample_.Reset();
+    output_buffer_size_ = 0;
+    RefreshOutputStreamInfo();
+    CaptureSequenceHeader();
+    return true;
+  };
+
+  if (!try_update_rate()) {
+    VideoEncoderConfig cfg = config_;
+    if (!Reconfigure(cfg)) {
+      LOG_ERROR << "Media Foundation encoder could not retarget to " << fps << " fps";
+    }
+  }
+#endif
 }
 
 void MediaFoundationVideoEncoder::SetClockOrigin(std::chrono::steady_clock::time_point origin) {
