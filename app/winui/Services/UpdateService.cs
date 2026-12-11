@@ -28,7 +28,10 @@ namespace CastMirror.Services
             if (text.StartsWith("windows-", StringComparison.OrdinalIgnoreCase) ||
                 text.StartsWith("linux-", StringComparison.OrdinalIgnoreCase))
             {
-                text = text[text.IndexOf('-') + 1..];
+                // The index has to be computed first: `text[text.IndexOf('-') + 1..]`
+                // parses as `int + Range` and does not compile.
+                int prefix_end = text.IndexOf('-');
+                text = text[(prefix_end + 1)..];
             }
             text = text.TrimStart('v', 'V');
             int dash = text.IndexOfAny(new[] { '-', '+' });
