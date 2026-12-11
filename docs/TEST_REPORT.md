@@ -2,14 +2,14 @@
 
 **Date:** 2026-11-18  
 **Target:** CastMirror v1.0.4 (`castcore` + GTK 4 GUI + WinUI 3 GUI + CLI + Tools)  
-**Test Suite:** Google Test + CTest (<!-- testcount -->288<!-- /testcount --> cases) + WinUI xUnit (`tests/winui/`) + libFuzzer (`tests/fuzz/`) + CI Sanitizers & Soak Gates
+**Test Suite:** Google Test + CTest (<!-- testcount -->297<!-- /testcount --> cases) + WinUI xUnit (`tests/winui/`) + libFuzzer (`tests/fuzz/`) + CI Sanitizers & Soak Gates
 
 ---
 
 ## 1. Executive Summary
 
 All phases of the CastMirror implementation plan defined in `ARCHITECTURE.md` have been audited against `v1.0.4`:
-- **Unit & Integration Tests:** <!-- testcount -->288<!-- /testcount --> test cases, counted from the `TEST(`/`TEST_F(`/`TEST_P(` macros in the sources registered in `tests/CMakeLists.txt`. The per-suite table below is verified by `python3 scripts/count_tests.py --check`; run `ctest --test-dir <build> --output-on-failure` for the live pass/fail list.
+- **Unit & Integration Tests:** <!-- testcount -->297<!-- /testcount --> test cases, counted from the `TEST(`/`TEST_F(`/`TEST_P(` macros in the sources registered in `tests/CMakeLists.txt`. The per-suite table below is verified by `python3 scripts/count_tests.py --check`; run `ctest --test-dir <build> --output-on-failure` for the live pass/fail list.
   - **Registered vs. counted is not the same number, by design.** `count_tests.py` counts macros across all platform files in `TEST_SOURCES`; `ctest` reports the cases `gtest_discover_tests` actually compiles and registers on *this* platform. `tests/CMakeLists.txt` removes `test_portal_source.cc` (3 Wayland portal cases) on Windows and `test_wgc_window_source.cc` (5 WGC cases) on non-Windows platforms, and `#ifdef _WIN32` / `#if !defined(_WIN32)` guards select platform-specific cases inside shared files (on Linux, **272** cases register under `ctest --test-dir build -N`, with the X11 and Windows-only cases reporting `Skipped` when their environment is absent). Skipped platform cases are passes, not failures.
 - **Latency Budget:** (historical lab measurements from `docs/bench/baseline.csv` — see Section 3 below)
   - 1080p60 Video Encode Latency: **9.74 ms - 12.48 ms** (Budget <= 16.6 ms) -> **PASSED (baseline)**
@@ -58,14 +58,14 @@ What this run did not cover, and why it matters:
 | Test source | Cases | Coverage |
 |---|---|---|
 | `test_state_machine.cc` | 6 | State transitions, callback notification, retry limits |
-| `test_config.cc` | 4 | Defaults, save/load round-trip |
-| `test_capability_model.cc` | 5 | Model classification, preset recommendations, capture-fps passthrough |
+| `test_config.cc` | 6 | Defaults, save/load round-trip |
+| `test_capability_model.cc` | 6 | Model classification, preset recommendations, capture-fps passthrough |
 | `test_offer_answer.cc` | 8 | OFFER JSON, ANSWER parsing, custom audio bitrate, status query |
 | `test_crypto.cc` | 2 | AES-128-CTR round-trip, per-frame ciphertext variance |
 | `test_rtp_rtcp.cc` | 14 | 7-byte Cast RTP header, MTU slicing, CAST/CST2 feedback, checkpoint expansion |
-| `test_adaptive.cc` | 25 | Loss downshifts, RTT/jitter delay scaling, bitrate ramp-up, cooldown |
-| `test_encoders.cc` | 21 | H.264 Annex-B output, Reconfigure, multi-slice, intra-refresh, Opus cadence |
-| `test_cast_e2e.cc` | 16 | Full TLS + OFFER/ANSWER + media streaming + Stop against the simulated receiver |
+| `test_adaptive.cc` | 26 | Loss downshifts, RTT/jitter delay scaling, bitrate ramp-up, cooldown |
+| `test_encoders.cc` | 22 | H.264 Annex-B output, Reconfigure, multi-slice, intra-refresh, Opus cadence |
+| `test_cast_e2e.cc` | 17 | Full TLS + OFFER/ANSWER + media streaming + Stop against the simulated receiver |
 | `test_device_selection.cc` | 2 | Last-device resolution by id then IP, display index |
 | `test_logger.cc` | 4 | Severity filter, callback delivery |
 | `test_display_capture.cc` | 15 | Synthetic/X11 enumerate, start and 60 fps cadence, DMA-BUF metadata, WGC pacing (`_WIN32` only) |
@@ -79,7 +79,7 @@ What this run did not cover, and why it matters:
 | `test_source_selection.cc` | 5 | Window support reporting, geometry, config persistence |
 | `test_device_auth.cc` | 7 | Device-auth challenge/response |
 | `test_c_api.cc` | 12 | C ABI structs, string truncation and NUL-termination contract |
-| `test_device_discovery.cc` | 27 | mDNS TXT parsing, device list, subnet probe |
+| `test_device_discovery.cc` | 30 | mDNS TXT parsing, device list, subnet probe |
 | `test_net_platform.cc` | 7 | Interface enumeration, socket init idempotence, error classification |
 | `test_gpu_processor.cc` | 8 | Letterbox geometry, YUV/NV12 conversion correctness, invalid args |
 | `test_pixel_convert.cc` | 8 | Half-float, BGRA/RGBA, RGB10A2 unpacking, HDR-to-SDR tone mapping |
@@ -89,7 +89,7 @@ What this run did not cover, and why it matters:
 | `test_audio_capture.cc` | 15 | 10 ms cadence, monotonic timestamps, join-or-detach worker cleanup, live PulseAudio backend |
 | `test_audio_rate_tracker.cc` | 7 | Sound-card rate fit: fast/slow clocks, stale and stall-contaminated windows |
 | `test_wgc_window_source.cc` | 5 | WGC content-instant tracking, missing/negative instant fallback, drift prevention (_WIN32 only) |
-| **Total** | <!-- testcount -->288<!-- /testcount --> | 32 files registered in `tests/CMakeLists.txt` |
+| **Total** | <!-- testcount -->297<!-- /testcount --> | 32 files registered in `tests/CMakeLists.txt` |
 <!-- testsuite:end -->
 
 ---

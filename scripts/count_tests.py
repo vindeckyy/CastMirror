@@ -37,6 +37,11 @@ MARKER_RE = re.compile(r"<!--\s*testcount\s*-->(\d+)<!--\s*/testcount\s*-->")
 # README's shields badge carries the count inside a URL, where an HTML comment
 # marker is not legal, so it is rewritten by pattern instead.
 BADGE_RE = re.compile(r"(img\.shields\.io/badge/tests-)[A-Za-z0-9]+")
+# The badge carries the count twice: in the image URL and in its alt text,
+# which is what a screen reader announces. Rewriting only the URL left the
+# alt saying "288 tests" next to a badge that read 297.
+BADGE_TAG_RE = re.compile(r"<img[^>]*img\.shields\.io/badge/tests-[^>]*>")
+BADGE_ALT_RE = re.compile(r'(alt=")\d+( tests")')
 README_TARGET = ROOT / "README.md"
 SUITE_RE = re.compile(r"<!--\s*testsuite:start\s*-->.*?<!--\s*testsuite:end\s*-->",
                       re.DOTALL)
@@ -176,7 +181,18 @@ def main():
                 readme_new = MARKER_RE.sub(
                     lambda m: f"<!-- testcount -->{total}<!-- /testcount -->", readme_new)
             if has_badge:
-                readme_new = BADGE_RE.sub(lambda m: m.group(1) + str(total), readme_new)
+                def rewrite_badge_tag(match):
+                    tag = BADGE_RE.sub(lambda m: m.group(1) + str(total), match.group(0))
+                    return BADGE_ALT_RE.sub(
+                        lambda m: m.group(1) + str(total) + m.group(2), tag)
+
+                # Scoped to the badge's own <img> so an unrelated "N tests" in
+                # prose cannot be rewritten; falls back to the URL-only rewrite
+                # if the badge is not in a plain <img> tag.
+                if BADGE_TAG_RE.search(readme_new):
+                    readme_new = BADGE_TAG_RE.sub(rewrite_badge_tag, readme_new)
+                else:
+                    readme_new = BADGE_RE.sub(lambda m: m.group(1) + str(total), readme_new)
             if readme_new != readme_text:
                 stale.append(README_TARGET)
                 if not args.check:

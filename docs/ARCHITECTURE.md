@@ -339,7 +339,7 @@ Classification uses lowercased mDNS `md` substring matching (`CapabilityModel::E
 
 ## 14. Testing strategy
 
-- **Native C++ Unit & E2E (`tests/`):** Google Test (`castmirror_tests`, <!-- testcount -->288<!-- /testcount --> `TEST`/`TEST_F`/`TEST_P` macros across 32 files in `tests/CMakeLists.txt`; the platform-applicable subset is registered with CTest — 272 cases on Linux, with display- and platform-specific cases reporting as skipped when their environment is absent).
+- **Native C++ Unit & E2E (`tests/`):** Google Test (`castmirror_tests`, <!-- testcount -->297<!-- /testcount --> `TEST`/`TEST_F`/`TEST_P` macros across 32 files in `tests/CMakeLists.txt`; the platform-applicable subset is registered with CTest — 272 cases on Linux, with display- and platform-specific cases reporting as skipped when their environment is absent).
 - **WinUI .NET Unit Tests (`tests/winui/`):** xUnit (`CastMirror.Tests.csproj` — `LocalizationTests.cs` & `ServiceTests.cs`) verifying XAML/C#/TSV translation key parity across `de`/`es`/`fr`, `CastCoreBridge` ABI v3 layout/marshaling, `SettingsService`, `DiagnosticsService`, `CrashHandler`, and `UpdateService`.
 - **libFuzzer Harnesses (`tests/fuzz/`):** `fuzz_rtcp_parser` and `fuzz_mdns_parser` built with Clang (`-DCASTMIRROR_BUILD_FUZZERS=ON`).
 - **Sanitizers & Coverage (CI):** Ubuntu ASan+UBSan, Ubuntu TSan (`tests/tsan_suppressions.txt`), Windows Clang UBSan trap mode (`scripts/run_ubsan.ps1`), and `gcovr` coverage (≥55% line threshold on `core/`).
