@@ -18,15 +18,23 @@ inline uint32_t ReadUint32BE(const uint8_t* p) {
          (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
 }
 
-// Expands an 8-bit truncated frame ID to a 32-bit frame ID closest to (and <=) reference
+// Expands an 8-bit truncated frame ID to the newest 32-bit frame ID that is
+// <= reference_id (the last frame sent on that stream). Receiver feedback can
+// only name frames we have already sent, so this is the only valid expansion,
+// and it stays correct while the receiver lags up to 255 frames behind. The
+// earlier nearest-within-128 rule turned a checkpoint stuck more than 128
+// frames back (a receiver waiting on a frame lost in a Wi-Fi dropout) into a
+// frame up to 128 ahead of anything sent, which made the transport wipe its
+// retransmit cache and left the receiver frozen for good.
 uint32_t ExpandFrameId(uint8_t truncated_id, uint32_t reference_id) {
-  uint32_t candidate = (reference_id & ~0xFFu) | truncated_id;
-  if (static_cast<uint64_t>(candidate) > static_cast<uint64_t>(reference_id) + 128ULL) {
-    if (candidate >= 256) candidate -= 256;
-  } else if (static_cast<uint64_t>(candidate) + 128ULL < static_cast<uint64_t>(reference_id)) {
-    candidate += 256;
+  const uint32_t candidate = (reference_id & ~0xFFu) | truncated_id;
+  if (candidate <= reference_id) {
+    return candidate;
   }
-  return candidate;
+  // Below the first 256 frames there is no earlier window to fall back to; the
+  // id names a frame that was never sent, so leave it ahead of reference_id
+  // where SafeCacheEraseLimit() ignores it.
+  return reference_id >= 256 ? candidate - 256 : candidate;
 }
 
 uint32_t ReferenceFrameId(uint32_t media_ssrc, uint32_t fallback,

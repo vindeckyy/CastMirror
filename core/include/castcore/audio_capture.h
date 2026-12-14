@@ -17,9 +17,10 @@ class IAudioCapture {
   virtual bool Start(int sample_rate = 48000, int channels = 2) = 0;
   virtual void Stop() = 0;
   virtual bool IsCapturing() const = 0;
-  // Advisory: mute local playback while capturing. Windows WASAPI ignores it,
-  // and the PulseAudio backend cannot honour it — the monitor tap is after the
-  // sink volume, so muting the sink would silence the captured stream too.
+  // Advisory: silence local playback while capturing. Honoured on PipeWire,
+  // where the sink monitor has its own volume. Windows WASAPI and real
+  // PulseAudio ignore it: there the monitor tap follows the sink volume, so
+  // turning the sink down would silence the captured stream too.
   virtual void SetHostSilence(bool silence) { (void)silence; }
   // Capture only this process (and the processes it starts) instead of everything
   // the PC plays. 0, the default, means the whole system. Set before Start().

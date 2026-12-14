@@ -606,12 +606,12 @@ TEST(CastTransportTest, PrioritizesNackRetransmits) {
   close(recv_fd);
 }
 
-TEST(CastTransportTest, RetransmitCacheBoundedTo500msWorthOfFrames) {
+TEST(CastTransportTest, RetransmitCacheKeepsUnackedFramesUpToCap) {
   CastTransport transport;
   ASSERT_TRUE(transport.Start("127.0.0.1", 34599));
 
   uint32_t ssrc = 2;  // video SSRC
-  for (uint32_t fid = 0; fid < 80; ++fid) {
+  for (uint32_t fid = 0; fid < 200; ++fid) {
     RtpPacket pkt;
     pkt.frame_id = fid;
     pkt.packet_id = 0;
@@ -633,9 +633,9 @@ TEST(CastTransportTest, RetransmitCacheBoundedTo500msWorthOfFrames) {
     transport.SendPackets({pkt});
   }
 
-  // Cache must not exceed 30 video frames (500 ms @ 60fps)
-  EXPECT_LE(transport.GetCachedFrameCount(ssrc), 30u);
-  EXPECT_GT(transport.GetCachedFrameCount(ssrc), 0u);
+  // With no acknowledgements the cache holds exactly the cap: enough for a
+  // receiver to recover from a dropout of several seconds, but still bounded.
+  EXPECT_EQ(transport.GetCachedFrameCount(ssrc), CastTransport::kMaxUnackedFramesCached);
   transport.Stop();
 }
 
@@ -856,27 +856,30 @@ TEST(CastTransportTest, TruncatedCheckpointCannotEvictInFlightFrame) {
                      &sender_len),
             0);
 
-  // 8-bit checkpoint 24 expands to frame 24, which is 20 frames ahead of the
-  // newest frame we have actually sent (4). The receive loop must not erase
-  // frame 4 — the newest in-flight frame.
-  auto fb = BuildCastCheckpointPacket(10001, ssrc, /*checkpoint_id_8=*/24, 200);
-  ASSERT_EQ(sendto(recv_fd,
-                   reinterpret_cast<const char*>(fb.data()),
-                   fb.size(),
-                   0,
-                   reinterpret_cast<struct sockaddr*>(&sender_addr),
-                   sizeof(sender_addr)),
-            static_cast<ssize_t>(fb.size()));
+  // 8-bit checkpoint 24 names a frame 20 ahead of the newest frame sent (4),
+  // which the receiver cannot have. It must erase nothing. A valid checkpoint
+  // (2) follows so the test can tell when both have been processed: only
+  // frames 3 and 4 may remain. The old rule erased up to last_sent - 1 on the
+  // bogus one, leaving a single frame.
+  for (uint8_t checkpoint : {uint8_t{24}, uint8_t{2}}) {
+    auto fb = BuildCastCheckpointPacket(10001, ssrc, checkpoint, 200);
+    ASSERT_EQ(sendto(recv_fd,
+                     reinterpret_cast<const char*>(fb.data()),
+                     fb.size(),
+                     0,
+                     reinterpret_cast<struct sockaddr*>(&sender_addr),
+                     sizeof(sender_addr)),
+              static_cast<ssize_t>(fb.size()));
+  }
 
   // Wait for the receive loop to act on the feedback.
   for (int i = 0; i < 50 && transport.GetCachedFrameCount(ssrc) == 5u; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-  const size_t remaining = transport.GetCachedFrameCount(ssrc);
-  EXPECT_LT(remaining, 5u) << "Feedback was never processed";
-  EXPECT_GE(remaining, 1u)
-      << "A truncated checkpoint ahead of last_sent erased the newest in-flight frame";
+  EXPECT_EQ(transport.GetCachedFrameCount(ssrc), 2u)
+      << "An impossible checkpoint ahead of last_sent erased frames still in flight";
 
   transport.Stop();
   close(recv_fd);

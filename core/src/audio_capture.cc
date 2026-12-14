@@ -228,6 +228,136 @@ bool PulseQuerySinkLatency(pa_context* ctx, pa_mainloop* ml, const std::string& 
   return true;
 }
 
+// Runs the mainloop until *done is set or two seconds pass.
+void PulseWait(pa_mainloop* ml, pa_operation* op, const int* done) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (*done == 0 && std::chrono::steady_clock::now() < deadline) {
+    if (pa_mainloop_iterate(ml, 1, nullptr) < 0) break;
+  }
+  pa_operation_unref(op);
+}
+
+// True when the server is PipeWire's PulseAudio emulation. There a sink's
+// monitor has its own volume and mute (monitorVolumes / monitorMute), separate
+// from the speaker volume unless the user turned monitor.channel-volumes on,
+// so the speakers can be turned down without silencing what the monitor
+// records. On a real PulseAudio server the monitor follows the sink's software
+// volume, so doing the same there would send the receiver silence.
+bool PulseServerIsPipeWire(pa_context* ctx, pa_mainloop* ml) {
+  if (!ctx || !ml) return false;
+  struct Probe {
+    bool pipewire = false;
+    int done = 0;
+  } probe;
+  pa_operation* op = pa_context_get_server_info(
+      ctx,
+      [](pa_context*, const pa_server_info* info, void* userdata) {
+        auto* p = static_cast<Probe*>(userdata);
+        if (info && info->server_name && std::strstr(info->server_name, "PipeWire")) {
+          p->pipewire = true;
+        }
+        p->done = 1;
+      },
+      &probe);
+  if (!op) return false;
+  PulseWait(ml, op, &probe.done);
+  return probe.pipewire;
+}
+
+bool PulseGetSinkVolume(pa_context* ctx, pa_mainloop* ml, const std::string& sink,
+                        pa_cvolume* volume_out) {
+  if (!ctx || !ml || sink.empty() || !volume_out) return false;
+  struct Probe {
+    pa_cvolume volume{};
+    int done = 0;
+    bool ok = false;
+  } probe;
+  pa_operation* op = pa_context_get_sink_info_by_name(
+      ctx,
+      sink.c_str(),
+      [](pa_context*, const pa_sink_info* info, int eol, void* userdata) {
+        auto* p = static_cast<Probe*>(userdata);
+        if (eol != 0) {
+          p->done = 1;
+          return;
+        }
+        if (info) {
+          p->volume = info->volume;
+          p->ok = true;
+        }
+      },
+      &probe);
+  if (!op) return false;
+  PulseWait(ml, op, &probe.done);
+  if (!probe.ok) return false;
+  *volume_out = probe.volume;
+  return true;
+}
+
+bool PulseSetSinkVolume(pa_context* ctx, pa_mainloop* ml, const std::string& sink,
+                        const pa_cvolume& volume) {
+  if (!ctx || !ml || sink.empty()) return false;
+  struct Result {
+    int done = 0;
+    int success = 0;
+  } result;
+  pa_operation* op = pa_context_set_sink_volume_by_name(
+      ctx,
+      sink.c_str(),
+      &volume,
+      [](pa_context*, int success, void* userdata) {
+        auto* r = static_cast<Result*>(userdata);
+        r->success = success;
+        r->done = 1;
+      },
+      &result);
+  if (!op) return false;
+  PulseWait(ml, op, &result.done);
+  return result.done == 1 && result.success != 0;
+}
+
+// Puts a sink back to |saved| over a connection of its own, so it works after
+// the capture's context is gone. Leaves the sink alone if its volume is no
+// longer the silence we set: the user changed it during the cast.
+void PulseRestoreSinkVolume(const std::string& sink, const pa_cvolume& saved) {
+  pa_mainloop* ml = pa_mainloop_new();
+  if (!ml) return;
+  pa_context* ctx = pa_context_new(pa_mainloop_get_api(ml), "CastMirror-restore");
+  bool ready = false;
+  if (ctx && pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr) >= 0) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const pa_context_state_t st = pa_context_get_state(ctx);
+      if (st == PA_CONTEXT_READY) {
+        ready = true;
+        break;
+      }
+      if (!PA_CONTEXT_IS_GOOD(st)) break;
+      if (pa_mainloop_iterate(ml, 1, nullptr) < 0) break;
+    }
+  }
+  if (ready) {
+    pa_cvolume current{};
+    if (!PulseGetSinkVolume(ctx, ml, sink, &current)) {
+      LOG_WARN << "Could not read " << sink << " to restore local playback";
+    } else if (!pa_cvolume_is_muted(&current)) {
+      LOG_INFO << "Local playback on " << sink
+               << " was changed during the cast; leaving it as it is";
+    } else if (PulseSetSinkVolume(ctx, ml, sink, saved)) {
+      LOG_INFO << "Restored local playback on " << sink;
+    } else {
+      LOG_WARN << "Could not restore local playback on " << sink;
+    }
+  } else {
+    LOG_WARN << "Could not reach PulseAudio to restore local playback on " << sink;
+  }
+  if (ctx) {
+    pa_context_disconnect(ctx);
+    pa_context_unref(ctx);
+  }
+  pa_mainloop_free(ml);
+}
+
 }  // namespace
 
 class PulseAudioCapture : public IAudioCapture {
@@ -358,15 +488,36 @@ class PulseAudioCapture : public IAudioCapture {
       return false;
     }
 
-    // Host-speaker muting is not possible from this side of the monitor: on
-    // PulseAudio and PipeWire the sink's monitor is tapped after the sink
-    // volume, so zeroing or muting the sink silences the capture as well and
-    // the receiver gets pure silence while every log still says audio is on.
-    // Silencing only the room needs every stream rerouted through a null sink
-    // first; until that exists, the room plays and the TV gets the audio.
+    // Silence the room, not the cast. Only PipeWire keeps the monitor's
+    // volume separate from the speakers (see PulseServerIsPipeWire); on a real
+    // PulseAudio server the monitor follows the sink volume, so the speakers
+    // keep playing there rather than sending the receiver silence. Turn the
+    // volume down but leave mute alone: unmuting would be a change the user
+    // never asked for. Users who set monitor.channel-volumes can switch
+    // "Silence host speakers" off in Settings.
     if (silence_host_) {
-      LOG_INFO << "Host speakers play during a cast: the PulseAudio monitor is tapped after the "
-                  "sink volume, so muting the sink would also silence the TV stream";
+      if (PulseServerIsPipeWire(ctx_, ml_)) {
+        pa_cvolume saved{};
+        if (PulseGetSinkVolume(ctx_, ml_, sink_name, &saved)) {
+          pa_cvolume silent{};
+          pa_cvolume_set(&silent, saved.channels > 0 ? saved.channels : 2, PA_VOLUME_MUTED);
+          if (pa_cvolume_is_muted(&saved)) {
+            LOG_INFO << "Local playback on " << sink_name << " is already at zero volume";
+          } else if (PulseSetSinkVolume(ctx_, ml_, sink_name, silent)) {
+            silenced_sink_ = sink_name;
+            saved_sink_volume_ = saved;
+            LOG_INFO << "Silenced local playback on " << sink_name
+                     << " (volume 0; the PipeWire monitor keeps its own volume)";
+          } else {
+            LOG_WARN << "Could not silence " << sink_name << "; host speakers will play";
+          }
+        } else {
+          LOG_WARN << "Could not read " << sink_name << "; host speakers will play";
+        }
+      } else {
+        LOG_INFO << "Host speakers play during a cast: on PulseAudio the monitor is tapped after "
+                    "the sink volume, so muting the sink would also silence the TV stream";
+      }
     }
 
     running_ = true;
@@ -387,6 +538,10 @@ class PulseAudioCapture : public IAudioCapture {
       JoinOrDetach(capture_thread_, 500, "PulseAudio capture");
     }
     CleanupPulse();
+    if (!silenced_sink_.empty()) {
+      PulseRestoreSinkVolume(silenced_sink_, saved_sink_volume_);
+      silenced_sink_.clear();
+    }
   }
 
   bool IsCapturing() const override { return running_.load(); }
@@ -1005,6 +1160,9 @@ class PulseAudioCapture : public IAudioCapture {
   pa_operation* sink_info_op_ = nullptr;
   std::string active_sink_;
   std::string record_device_;
+  // Sink whose volume Start() turned down, and the volume to put back.
+  std::string silenced_sink_;
+  pa_cvolume saved_sink_volume_{};
   bool sink_event_pending_ = false;
   bool sink_changed_ = false;
   std::string pending_new_sink_;
