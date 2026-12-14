@@ -3,13 +3,21 @@
 All notable changes to CastMirror. Versions follow [Semantic Versioning](https://semver.org/).
 
 
-## Unreleased
+## 1.0.6 - 2026-12-14
 
 ### Fixed
 - Linux audio no longer drifts against video when the sound card's sample clock is not exactly 48 kHz. The PulseAudio timeline now measures the delivered sample rate against `steady_clock` over a stall-rejecting 25 s window and retunes its step, so a crystal that is 100 ppm fast no longer accumulates seconds of lip-sync error over a long film. The step change rebases the anchor, which keeps the next timestamp exactly where it was.
 - PulseAudio frames delivered with a hole (`pa_stream_peek` returning no data for a span) are now treated as silence instead of being skipped, which used to shorten the audio timeline by the hole and step the sound ahead of the picture.
 - Sink latency above 250 ms (Bluetooth and network sinks) no longer makes the first audio frame anchor to `now`: the projection is capped at one second instead of being rejected, and the shared RTP origin moved one second into the past to match.
 - The session no longer folds silence keepalives into the logged A/V capture offset; only real captured audio frames are sampled.
+- Switching the PulseAudio default sink during a cast, or a quantum boundary in the monitor stream, no longer slips the audio clock or stalls capture.
+- On Windows, audio from an endpoint that is not 48 kHz stereo stays on the video clock. Outlier windows are dropped from the measured rate, and a performance-counter timestamp is scaled as a performance counter rather than as a 100 ns tick. A window-capture instant is read from `SystemRelativeTime` in those same units.
+- Opus RTP timestamps advance by the samples actually encoded, including codec lookahead, and a video frame keeps its capture instant through the FFmpeg and Media Foundation encoders.
+- The Linux "Mute computer speakers while streaming" switch is disabled. A PulseAudio or PipeWire monitor is tapped after the sink volume, so muting the speakers would also silence the TV. Mute the TV from the Live tab, or mute the speakers yourself.
+- A bitrate change while encoding with libopenh264 (Fedora ffmpeg-free) reopens the encoder. That library only reads the bitrate when it is created, so the previous in-place update never applied.
+- Choosing a preset no longer overwrites a playout delay you set by hand. One Game cast used to replace it with 150 ms.
+- `castmirror` cast-to-last keeps `--preset`, `--bitrate` and `--codec`.
+- Starting a new cast while the previous one is still stopping no longer raises a Wayland screen-share prompt.
 
 ### Added
 - A stalled or desynced TV picture now recovers in at most two seconds. Every encoder emits a recoverable frame every two seconds instead of once per 10,000 frames, and the sender asks for a keyframe when the receiver NACKs a frame that has left the retransmit cache or reports a NACK burst. Previously a receiver with one bad reference could sit on a frozen picture for almost three minutes.

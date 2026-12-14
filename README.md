@@ -7,8 +7,8 @@
 <p align="center">
   Mirror your Windows PC to a Chromecast or Google TV.<br>
   Your whole screen or one window, with sound, and no Chrome.<br>
-  <a href="https://github.com/vindeckyy/CastMirror/releases/tag/windows-v1.0.5">Download for Windows</a> ·
-  <a href="https://github.com/vindeckyy/CastMirror/releases/tag/linux-v1.0.5">Download for Linux</a> ·
+  <a href="https://github.com/vindeckyy/CastMirror/releases/tag/windows-v1.0.6">Download for Windows</a> ·
+  <a href="https://github.com/vindeckyy/CastMirror/releases/tag/linux-v1.0.6">Download for Linux</a> ·
   <a href="https://vindeckyy.github.io/CastMirror/">Docs</a>
 </p>
 
@@ -26,7 +26,7 @@
 
 ## Install
 
-1. Download `CastMirror-Setup-1.0.5-x64.exe` from the [Windows 1.0.5 release](https://github.com/vindeckyy/CastMirror/releases/tag/windows-v1.0.5) (or the [latest release](https://github.com/vindeckyy/CastMirror/releases/latest)).
+1. Download `CastMirror-Setup-1.0.6-x64.exe` from the [Windows 1.0.6 release](https://github.com/vindeckyy/CastMirror/releases/tag/windows-v1.0.6) (or the [latest release](https://github.com/vindeckyy/CastMirror/releases/latest)).
 2. Run it. The installer adds a Start menu entry and a Windows Firewall rule for private and domain networks, so Windows doesn't stop discovery with a prompt.
 3. Turn your TV on, put it on the same Wi-Fi as the PC, and open CastMirror.
 
@@ -102,15 +102,15 @@ Architecture notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), the Cast
 
 ## Linux
 
-The same `castcore` engine builds on Linux with a GTK 4 app (`castmirror-gui`) and an interactive/flag CLI (`castmirror`). It has its own release, [`linux-v1.0.5`](https://github.com/vindeckyy/CastMirror/releases/tag/linux-v1.0.5), with `.deb` and `.rpm` packages:
+The same `castcore` engine builds on Linux with a GTK 4 app (`castmirror-gui`) and an interactive/flag CLI (`castmirror`). It has its own release, [`linux-v1.0.6`](https://github.com/vindeckyy/CastMirror/releases/tag/linux-v1.0.6), with `.deb` and `.rpm` packages:
 
 ```bash
-sudo apt install ./castmirror_1.0.5_x86_64.deb           # Ubuntu 24.04 and derivatives
-sudo apt install ./castmirror_1.0.5_debian13_x86_64.deb  # Debian 13 (trixie)
+sudo apt install ./castmirror_1.0.6_x86_64.deb           # Ubuntu 24.04 and derivatives
+sudo apt install ./castmirror_1.0.6_debian13_x86_64.deb  # Debian 13 (trixie)
 castmirror-gui
 ```
 
-An RPM (`castmirror_1.0.5_x86_64.rpm`) is also attached to the release on a best-effort basis, with checksums for all Linux packages in `SHA256SUMS`.
+An RPM (`castmirror_1.0.6_x86_64.rpm`) is also attached to the release on a best-effort basis, with checksums for all Linux packages in `SHA256SUMS`.
 
 The two `.deb` files are not interchangeable: each is built on its own distro, because the binaries link that distro's FFmpeg sonames (FFmpeg 6 on Ubuntu 24.04, FFmpeg 7 on Debian 13). Installing the Ubuntu package on Debian 13 fails on `libavcodec60` / `libavutil58` / `libswscale7`, which do not exist there.
 
