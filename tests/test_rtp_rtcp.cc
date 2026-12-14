@@ -147,9 +147,10 @@ TEST(RtcpCacheTest, IgnoresTruncatedCheckpointAheadOfLastSent) {
   // 33 frames ahead: beyond the truncation window, keep the whole cache.
   EXPECT_EQ(CastTransport::SafeCacheEraseLimit(283, 250), 0u);
   EXPECT_EQ(CastTransport::SafeCacheEraseLimit(10, 250), 10u);
-  // 20 frames ahead (within the 8-bit truncation window) must NOT erase the
-  // newest in-flight frame (250): only up to last_sent - 1.
-  EXPECT_EQ(CastTransport::SafeCacheEraseLimit(270, 250), 249u);
+  // Any checkpoint ahead of the last frame sent is impossible and must not
+  // erase anything a lagging receiver may still NACK.
+  EXPECT_EQ(CastTransport::SafeCacheEraseLimit(270, 250), 0u);
+  EXPECT_EQ(CastTransport::SafeCacheEraseLimit(251, 250), 0u);
 }
 
 namespace {
@@ -361,6 +362,60 @@ TEST(RtcpParserTest, ResetsOutputFeedbackBetweenCalls) {
   EXPECT_FALSE(fb.picture_loss_indicator);
   EXPECT_TRUE(fb.nacks.empty());
   EXPECT_TRUE(fb.has_report_block);
+}
+
+TEST(RtcpParserTest, ExpandsCheckpointOfReceiverLaggingMoreThan128Frames) {
+  // Reproduces a real freeze: the receiver lost frame 178 in a Wi-Fi dropout
+  // and kept reporting checkpoint 177 (truncated 0xB1) and NACKing 178 while
+  // the sender moved on to frame 318. Expanding to the nearest id within 128
+  // read that as 433/434, frames never sent.
+  std::vector<uint8_t> rtcp(24, 0);
+  rtcp[0] = 0x8F;
+  rtcp[1] = 206;
+  rtcp[2] = 0x00;
+  rtcp[3] = 0x05;
+  WriteBe32(rtcp, 4, 10002);
+  WriteBe32(rtcp, 8, 2);
+  rtcp[12] = 'C';
+  rtcp[13] = 'A';
+  rtcp[14] = 'S';
+  rtcp[15] = 'T';
+  rtcp[16] = 177;  // truncated checkpoint
+  rtcp[17] = 1;  // one loss field
+  rtcp[18] = 0x01;
+  rtcp[19] = 0x90;  // 400 ms
+  rtcp[20] = 178;  // truncated frame id
+  rtcp[21] = 0xFF;
+  rtcp[22] = 0xFF;  // whole frame
+  rtcp[23] = 0x00;
+
+  std::map<uint32_t, uint32_t> last_by_ssrc;
+  last_by_ssrc[2] = 318;
+  RtcpFeedback fb;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(rtcp.data(), rtcp.size(), last_by_ssrc, fb));
+  EXPECT_EQ(fb.checkpoint_frame_id, 177u);
+  ASSERT_EQ(fb.nacks.size(), 1u);
+  EXPECT_EQ(fb.nacks[0].frame_id, 178u);
+  // The cache keeps everything after the real checkpoint.
+  EXPECT_EQ(CastTransport::SafeCacheEraseLimit(fb.checkpoint_frame_id, 318), 177u);
+}
+
+TEST(RtcpParserTest, ExpandsCheckpointEqualToLastSent) {
+  std::vector<uint8_t> rtcp(20, 0);
+  rtcp[0] = 0x8F;
+  rtcp[1] = 206;
+  rtcp[3] = 0x04;
+  WriteBe32(rtcp, 8, 2);
+  rtcp[12] = 'C';
+  rtcp[13] = 'A';
+  rtcp[14] = 'S';
+  rtcp[15] = 'T';
+  rtcp[16] = 0x3E;  // 318 & 0xFF
+  std::map<uint32_t, uint32_t> last_by_ssrc;
+  last_by_ssrc[2] = 318;
+  RtcpFeedback fb;
+  ASSERT_TRUE(RtcpParser::ParseCompoundPacket(rtcp.data(), rtcp.size(), last_by_ssrc, fb));
+  EXPECT_EQ(fb.checkpoint_frame_id, 318u);
 }
 
 TEST(RtcpParserTest, ExpandsFrameIdNearUint32MaxWithoutOverflow) {

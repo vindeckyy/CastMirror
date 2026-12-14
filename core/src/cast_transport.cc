@@ -344,10 +344,14 @@ bool CastTransport::SendPackets(const std::vector<RtpPacket>& packets) {
       frame_cache[current_fid][pkt.packet_id] = pkt;
     }
 
-    // Retransmit cache: bound memory by dropping oldest frames when cache
-    // exceeds 500 ms of video (30 frames @ 60fps) or 50 audio frames (500ms @ 10ms/frame).
-    // This prevents unbounded memory growth during persistent receiver stalls.
-    const size_t max_frames = is_video_frame ? 30 : 50;
+    // Retransmit cache: frames leave it when the receiver acknowledges them
+    // (checkpoint or CST2 ACK in the feedback handler). This cap only bounds
+    // memory while the receiver stalls. It matches Chrome's sender, which keeps
+    // up to 120 unacknowledged frames: a Wi-Fi dropout longer than the old
+    // 30-frame (about 1 s) cap evicted the very frame the receiver was waiting
+    // on, and the Chromecast receiver it was tested against kept NACKing that
+    // frame instead of skipping it, so the picture froze for the session.
+    const size_t max_frames = kMaxUnackedFramesCached;
     auto rtime_ssrc = last_retransmit_time_.find(ssrc);
     while (frame_cache.size() > max_frames) {
       const uint32_t evicted_fid = frame_cache.begin()->first;
@@ -664,6 +668,21 @@ void CastTransport::RetransmitPacket(uint32_t ssrc, uint32_t frame_id, uint16_t 
     std::lock_guard<std::mutex> clock(cache_mutex_);
     video_ssrc = (video_ssrc_ != 0 && ssrc == video_ssrc_);
     auto sit = packet_cache_.find(ssrc);
+    if (sit != packet_cache_.end() && sit->second.find(frame_id) == sit->second.end()) {
+      if (last_cache_miss_log_.time_since_epoch().count() == 0 ||
+          now - last_cache_miss_log_ >= std::chrono::seconds(1)) {
+        last_cache_miss_log_ = now;
+        const auto lit = last_sent_frame_id_.find(ssrc);
+        const auto cit = last_checkpoint_frame_id_.find(ssrc);
+        LOG_WARN << "NACK cache miss: ssrc=" << ssrc << " frame=" << frame_id
+                 << " packet=" << packet_id << " cache=["
+                 << (sit->second.empty() ? 0u : sit->second.begin()->first) << ".."
+                 << (sit->second.empty() ? 0u : sit->second.rbegin()->first)
+                 << "] size=" << sit->second.size()
+                 << " last_sent=" << (lit != last_sent_frame_id_.end() ? lit->second : 0u)
+                 << " checkpoint=" << (cit != last_checkpoint_frame_id_.end() ? cit->second : 0u);
+      }
+    }
     if (sit != packet_cache_.end()) {
       auto fit = sit->second.find(frame_id);
       if (fit != sit->second.end()) {
@@ -734,16 +753,11 @@ uint32_t CastTransport::SafeCacheEraseLimit(uint32_t checkpoint, uint32_t last_s
   // Handle 32-bit wrap: compute signed difference checkpoint - last_sent
   int32_t diff = static_cast<int32_t>(checkpoint - last_sent);
   if (diff > 0) {
-    // checkpoint is ahead of last_sent (including wrap-around).
-    if (diff > 32) {
-      // Too far ahead to be believable: keep the whole cache.
-      return 0;
-    }
-    // Within the truncation window the checkpoint may still be an
-    // 8-bit-truncated id that ExpandFrameId() expanded 1..32 frames ahead of
-    // what we have actually sent. The newest in-flight frame must never be
-    // erased, so only drop up to last_sent - 1.
-    return last_sent > 0 ? last_sent - 1 : 0;
+    // A checkpoint ahead of the last frame sent names a frame the receiver
+    // cannot have, so it carries no information about what to drop. Keep the
+    // whole cache: erasing on it threw away exactly the frames a lagging
+    // receiver was still asking for.
+    return 0;
   }
   // checkpoint <= last_sent (or behind) : safe to erase up to checkpoint
   // Also guard against checkpoint far behind due to wrap (diff < -1000000) is still safe as checkpoint is old
@@ -845,6 +859,7 @@ void CastTransport::ReceiveLoop() {
         auto lit = last_sent_frame_id_.find(block.sender_ssrc);
         if (lit == last_sent_frame_id_.end()) return;
         const uint32_t last_sent = lit->second;
+        last_checkpoint_frame_id_[block.sender_ssrc] = block.checkpoint_frame_id;
 
         auto sit = packet_cache_.find(block.sender_ssrc);
         auto rit = last_retransmit_time_.find(block.sender_ssrc);

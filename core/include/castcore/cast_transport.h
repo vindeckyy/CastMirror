@@ -27,6 +27,10 @@ namespace castcore {
 
 class CastTransport {
  public:
+  // Unacknowledged frames kept per stream for retransmission. 120 matches
+  // Chrome's sender (media/cast kMaxUnackedFrames) and stays under the
+  // 128-frame span that 8-bit truncated frame IDs can name unambiguously.
+  static constexpr size_t kMaxUnackedFramesCached = 120;
   using PliCallback = std::function<void()>;
   using FeedbackCallback = std::function<void(const RtcpFeedback& feedback)>;
   using SenderReportCallback =
@@ -127,6 +131,9 @@ class CastTransport {
   // Retransmission cache: ssrc -> frame_id -> packet_id -> RtpPacket
   std::map<uint32_t, std::map<uint32_t, std::map<uint16_t, RtpPacket>>> packet_cache_;
   std::map<uint32_t, uint32_t> last_sent_frame_id_;
+  // Last checkpoint the receiver reported per sender SSRC (guarded by cache_mutex_).
+  std::map<uint32_t, uint32_t> last_checkpoint_frame_id_;
+  std::chrono::steady_clock::time_point last_cache_miss_log_{};
   // Media SSRC of the most recent video frame; a NACK miss here means the
   // receiver's picture is missing data and needs a fresh keyframe.
   uint32_t video_ssrc_ = 0;
